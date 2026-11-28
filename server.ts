@@ -117,6 +117,13 @@ async function startServer() {
       broadcastDevices();
     });
 
+    socket.on('devices:refresh', () => {
+      const list = Array.from(devices.values())
+        .sort((a, b) => a.connectedAt - b.connectedAt)
+        .map(({ id, name, platform, busy }) => ({ id, name, platform, busy }));
+      socket.emit('devices:list', list);
+    });
+
     socket.on('mirror:request', (payload?: { targetId?: string }) => {
       const targetId = payload?.targetId;
       if (!targetId || targetId === socket.id) return;

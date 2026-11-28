@@ -10,6 +10,7 @@ export default function App() {
     deviceName,
     platform,
     isConnected,
+    isSearching,
     captureSupported,
     availableDevices,
     selectedDeviceId,
@@ -23,6 +24,7 @@ export default function App() {
     setStatusNote,
     localStream,
     remoteStream,
+    refreshDevices,
     updateDeviceName,
     startShareScreen,
     stopMirroring,
@@ -91,10 +93,12 @@ export default function App() {
               myDeviceName={deviceName}
               myPlatform={platform}
               isConnected={isConnected}
+              isSearching={isSearching}
               devices={availableDevices}
               selectedDeviceId={selectedDeviceId}
               onSelectDevice={(id) => setSelectedDeviceId(id || null)}
               onRenameDevice={updateDeviceName}
+              onRefreshDevices={refreshDevices}
             />
           ) : (
             <ActiveMirrorView

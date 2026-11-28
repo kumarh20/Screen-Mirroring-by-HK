@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { io, Socket } from 'socket.io-client';
+import { createSignalingClient, type SignalingClient } from '../services/signaling';
 import type {
   ActivePeer,
   DeviceInfo,
@@ -42,8 +42,9 @@ function getInitialDeviceName(): string {
 
 export function useScreenMirror() {
   const [deviceName, setDeviceName] = useState<string>(() => getInitialDeviceName());
-  const [mySocketId, setMySocketId] = useState<string | null>(null);
+  const [myId, setMyId] = useState<string | null>(null);
   const [isConnected, setIsConnected] = useState(false);
+  const [isSearching, setIsSearching] = useState(true);
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
 
@@ -66,13 +67,14 @@ export function useScreenMirror() {
     );
   }, []);
 
-  const socketRef = useRef<Socket | null>(null);
+  const signalingRef = useRef<SignalingClient | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const activePeerRef = useRef<ActivePeer | null>(null);
   const sessionStateRef = useRef<MirrorSessionState>('idle');
   const deviceNameRef = useRef<string>(deviceName);
   const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
+  const searchTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     deviceNameRef.current = deviceName;
@@ -85,6 +87,16 @@ export function useScreenMirror() {
   useEffect(() => {
     activePeerRef.current = activePeer;
   }, [activePeer]);
+
+  const triggerSearchPulse = useCallback(() => {
+    setIsSearching(true);
+    if (searchTimerRef.current !== null) {
+      window.clearTimeout(searchTimerRef.current);
+    }
+    searchTimerRef.current = window.setTimeout(() => {
+      setIsSearching(false);
+    }, 1200);
+  }, []);
 
   const cleanupWebRTC = useCallback(() => {
     pendingIceRef.current = [];
@@ -112,6 +124,7 @@ export function useScreenMirror() {
   const resetToIdle = useCallback(
     (note?: string) => {
       cleanupWebRTC();
+      signalingRef.current?.setBusy(false);
       setActivePeer(null);
       setIncomingRequest(null);
       setSessionState('idle');
@@ -127,9 +140,9 @@ export function useScreenMirror() {
     const currentState = sessionStateRef.current;
 
     if (currentState === 'waiting' && peer) {
-      socketRef.current?.emit('mirror:cancel', { targetId: peer.id });
+      signalingRef.current?.cancelMirrorRequest(peer.id);
     } else if (peer) {
-      socketRef.current?.emit('mirror:stop', { targetId: peer.id });
+      signalingRef.current?.stopMirror(peer.id);
     }
 
     resetToIdle();
@@ -146,10 +159,7 @@ export function useScreenMirror() {
 
       pc.onicecandidate = (event) => {
         if (event.candidate) {
-          socketRef.current?.emit('webrtc:ice-candidate', {
-            targetId: peerId,
-            candidate: event.candidate.toJSON(),
-          });
+          signalingRef.current?.sendIceCandidate(peerId, event.candidate.toJSON());
         }
       };
 
@@ -167,7 +177,7 @@ export function useScreenMirror() {
         const state = pc.iceConnectionState;
         if (state === 'failed' || state === 'closed') {
           if (sessionStateRef.current !== 'idle') {
-            socketRef.current?.emit('mirror:stop', { targetId: peerId });
+            signalingRef.current?.stopMirror(peerId);
             resetToIdle('Peer connection closed.');
           }
         }
@@ -179,148 +189,125 @@ export function useScreenMirror() {
   );
 
   useEffect(() => {
-    const queryServer =
-      typeof window !== 'undefined'
-        ? new URLSearchParams(window.location.search).get('server')
-        : null;
-    const signalingUrl =
-      queryServer ||
-      (import.meta as unknown as { env?: { VITE_SIGNALING_URL?: string } }).env
-        ?.VITE_SIGNALING_URL ||
-      undefined;
+    let mounted = true;
+    let activeClient: SignalingClient | null = null;
 
-    const socket = io(signalingUrl, {
-      transports: ['websocket', 'polling'],
-      reconnection: true,
-      reconnectionAttempts: 5,
-      reconnectionDelay: 1500,
-    });
-    socketRef.current = socket;
-
-    socket.on('connect', () => {
-      setIsConnected(true);
-      setMySocketId(socket.id ?? null);
-      socket.emit('device:register', {
-        name: deviceNameRef.current,
-        platform,
-      });
-    });
-
-    socket.on('connect_error', () => {
-      setIsConnected(false);
-    });
-
-    socket.on('disconnect', () => {
-      setIsConnected(false);
-    });
-
-    socket.on('devices:list', (list: DeviceInfo[]) => {
-      setDevices(list);
-    });
-
-    socket.on('mirror:incoming', (payload: IncomingRequest) => {
-      if (sessionStateRef.current !== 'idle') {
-        socket.emit('mirror:decline', { targetId: payload.fromId });
-        return;
-      }
-      setErrorMessage(null);
-      setStatusNote(null);
-      setIncomingRequest(payload);
-    });
-
-    socket.on('mirror:cancelled', (payload: { fromId: string }) => {
-      setIncomingRequest((prev) => (prev?.fromId === payload.fromId ? null : prev));
-    });
-
-    socket.on('mirror:declined', (payload: { peerId: string; peerName: string }) => {
-      if (sessionStateRef.current === 'waiting') {
-        resetToIdle(`${payload.peerName} declined the screen share request.`);
-      }
-    });
-
-    socket.on('mirror:error', (payload: { message: string }) => {
-      setErrorMessage(payload.message);
-      if (sessionStateRef.current === 'waiting') {
-        resetToIdle();
-      }
-    });
-
-    socket.on('mirror:accepted', async (payload: { peerId: string; peerName: string }) => {
-      const stream = localStreamRef.current;
-      if (!stream) {
-        socket.emit('mirror:stop', { targetId: payload.peerId });
-        resetToIdle('Screen capture stream was lost before connecting.');
-        return;
-      }
-
-      try {
-        setActivePeer({ id: payload.peerId, name: payload.peerName });
-        setSessionState('sharing');
-
-        const pc = createPeerConnection(payload.peerId);
-        stream.getTracks().forEach((track) => {
-          pc.addTrack(track, stream);
-        });
-
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-
-        socket.emit('webrtc:offer', {
-          targetId: payload.peerId,
-          sdp: pc.localDescription,
-        });
-      } catch {
-        socket.emit('mirror:stop', { targetId: payload.peerId });
-        resetToIdle('Failed to initialize WebRTC connection.');
-      }
-    });
-
-    socket.on('webrtc:offer', async (payload: { fromId: string; sdp: RTCSessionDescriptionInit }) => {
-      try {
-        const pc = createPeerConnection(payload.fromId);
-        await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
-
-        while (pendingIceRef.current.length > 0) {
-          const queued = pendingIceRef.current.shift();
-          if (queued) {
-            await pc.addIceCandidate(new RTCIceCandidate(queued));
-          }
+    createSignalingClient(deviceNameRef.current, platform, {
+      onConnect: (selfId) => {
+        if (!mounted) return;
+        setIsConnected(true);
+        setMyId(selfId);
+        triggerSearchPulse();
+      },
+      onDisconnect: () => {
+        if (!mounted) return;
+        setIsConnected(false);
+      },
+      onDevicesList: (list) => {
+        if (!mounted) return;
+        setDevices(list);
+      },
+      onIncomingRequest: (payload) => {
+        if (!mounted) return;
+        if (sessionStateRef.current !== 'idle') {
+          activeClient?.declineMirrorRequest(payload.fromId);
+          return;
+        }
+        setErrorMessage(null);
+        setStatusNote(null);
+        setIncomingRequest(payload);
+      },
+      onCancelled: (payload) => {
+        if (!mounted) return;
+        setIncomingRequest((prev) => (prev?.fromId === payload.fromId ? null : prev));
+      },
+      onDeclined: (payload) => {
+        if (!mounted) return;
+        if (sessionStateRef.current === 'waiting') {
+          resetToIdle(`${payload.peerName} declined the screen share request.`);
+        }
+      },
+      onError: (payload) => {
+        if (!mounted) return;
+        setErrorMessage(payload.message);
+        if (sessionStateRef.current === 'waiting') {
+          resetToIdle();
+        }
+      },
+      onAccepted: async (payload) => {
+        if (!mounted) return;
+        const stream = localStreamRef.current;
+        if (!stream) {
+          activeClient?.stopMirror(payload.peerId);
+          resetToIdle('Screen capture stream was lost before connecting.');
+          return;
         }
 
-        const answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
+        try {
+          activeClient?.setBusy(true);
+          setActivePeer({ id: payload.peerId, name: payload.peerName });
+          setSessionState('sharing');
 
-        socket.emit('webrtc:answer', {
-          targetId: payload.fromId,
-          sdp: pc.localDescription,
-        });
-      } catch {
-        socket.emit('mirror:stop', { targetId: payload.fromId });
-        resetToIdle('Failed to negotiate incoming video stream.');
-      }
-    });
+          const pc = createPeerConnection(payload.peerId);
+          stream.getTracks().forEach((track) => {
+            pc.addTrack(track, stream);
+          });
 
-    socket.on('webrtc:answer', async (payload: { fromId: string; sdp: RTCSessionDescriptionInit }) => {
-      try {
-        const pc = pcRef.current;
-        if (!pc) return;
-        await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
 
-        while (pendingIceRef.current.length > 0) {
-          const queued = pendingIceRef.current.shift();
-          if (queued) {
-            await pc.addIceCandidate(new RTCIceCandidate(queued));
+          if (pc.localDescription) {
+            activeClient?.sendOffer(payload.peerId, pc.localDescription);
           }
+        } catch {
+          activeClient?.stopMirror(payload.peerId);
+          resetToIdle('Failed to initialize WebRTC connection.');
         }
-      } catch {
-        socket.emit('mirror:stop', { targetId: payload.fromId });
-        resetToIdle('Failed to complete WebRTC handshake.');
-      }
-    });
+      },
+      onOffer: async (payload) => {
+        if (!mounted) return;
+        try {
+          const pc = createPeerConnection(payload.fromId);
+          await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
 
-    socket.on(
-      'webrtc:ice-candidate',
-      async (payload: { fromId: string; candidate: RTCIceCandidateInit }) => {
+          while (pendingIceRef.current.length > 0) {
+            const queued = pendingIceRef.current.shift();
+            if (queued) {
+              await pc.addIceCandidate(new RTCIceCandidate(queued));
+            }
+          }
+
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+
+          if (pc.localDescription) {
+            activeClient?.sendAnswer(payload.fromId, pc.localDescription);
+          }
+        } catch {
+          activeClient?.stopMirror(payload.fromId);
+          resetToIdle('Failed to negotiate incoming video stream.');
+        }
+      },
+      onAnswer: async (payload) => {
+        if (!mounted) return;
+        try {
+          const pc = pcRef.current;
+          if (!pc) return;
+          await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+
+          while (pendingIceRef.current.length > 0) {
+            const queued = pendingIceRef.current.shift();
+            if (queued) {
+              await pc.addIceCandidate(new RTCIceCandidate(queued));
+            }
+          }
+        } catch {
+          activeClient?.stopMirror(payload.fromId);
+          resetToIdle('Failed to complete WebRTC handshake.');
+        }
+      },
+      onIceCandidate: async (payload) => {
+        if (!mounted) return;
         try {
           const pc = pcRef.current;
           if (!pc || !pc.remoteDescription) {
@@ -331,26 +318,37 @@ export function useScreenMirror() {
         } catch {
           // Ignore stale ICE candidates during teardown
         }
+      },
+      onEnded: () => {
+        if (!mounted) return;
+        if (sessionStateRef.current !== 'idle') {
+          resetToIdle('Screen sharing session ended.');
+        }
+      },
+    }).then((client) => {
+      if (!mounted) {
+        client.disconnect();
+        return;
       }
-    );
-
-    socket.on('mirror:ended', () => {
-      if (sessionStateRef.current !== 'idle') {
-        resetToIdle('Screen sharing session ended.');
-      }
+      activeClient = client;
+      signalingRef.current = client;
     });
 
     return () => {
+      mounted = false;
+      if (searchTimerRef.current !== null) {
+        window.clearTimeout(searchTimerRef.current);
+      }
       cleanupWebRTC();
-      socket.disconnect();
-      socketRef.current = null;
+      activeClient?.disconnect();
+      signalingRef.current = null;
     };
-  }, [cleanupWebRTC, createPeerConnection, platform, resetToIdle]);
+  }, [cleanupWebRTC, createPeerConnection, platform, resetToIdle, triggerSearchPulse]);
 
   // Available devices excluding this browser session
   const availableDevices = useMemo(
-    () => devices.filter((d) => d.id !== mySocketId),
-    [devices, mySocketId]
+    () => devices.filter((d) => d.id !== myId),
+    [devices, myId]
   );
 
   // Clear selection automatically if selected device disconnects
@@ -362,6 +360,12 @@ export function useScreenMirror() {
     }
   }, [availableDevices, selectedDeviceId]);
 
+  const refreshDevices = useCallback(() => {
+    setErrorMessage(null);
+    triggerSearchPulse();
+    signalingRef.current?.refreshDevices();
+  }, [triggerSearchPulse]);
+
   const updateDeviceName = useCallback((nextName: string) => {
     const trimmed = nextName.trim().replace(/\s+/g, ' ').slice(0, 28);
     if (!trimmed) return;
@@ -371,7 +375,7 @@ export function useScreenMirror() {
     } catch {
       // ignore
     }
-    socketRef.current?.emit('device:rename', { name: trimmed });
+    signalingRef.current?.rename(trimmed);
   }, []);
 
   const startShareScreen = useCallback(async () => {
@@ -416,7 +420,7 @@ export function useScreenMirror() {
         videoTrack.onended = () => {
           const peer = activePeerRef.current;
           if (peer) {
-            socketRef.current?.emit('mirror:stop', { targetId: peer.id });
+            signalingRef.current?.stopMirror(peer.id);
           }
           resetToIdle('Screen sharing stopped.');
         };
@@ -424,7 +428,7 @@ export function useScreenMirror() {
 
       setActivePeer({ id: targetDevice.id, name: targetDevice.name });
       setSessionState('waiting');
-      socketRef.current?.emit('mirror:request', { targetId: targetDevice.id });
+      signalingRef.current?.sendMirrorRequest(targetDevice.id);
     } catch (err) {
       cleanupWebRTC();
       const error = err as DOMException;
@@ -452,12 +456,12 @@ export function useScreenMirror() {
     setStatusNote(null);
     setActivePeer({ id: req.fromId, name: req.fromName });
     setSessionState('receiving');
-    socketRef.current?.emit('mirror:accept', { targetId: req.fromId });
+    signalingRef.current?.acceptMirrorRequest(req.fromId);
   }, [incomingRequest]);
 
   const declineIncoming = useCallback(() => {
     if (!incomingRequest) return;
-    socketRef.current?.emit('mirror:decline', { targetId: incomingRequest.fromId });
+    signalingRef.current?.declineMirrorRequest(incomingRequest.fromId);
     setIncomingRequest(null);
   }, [incomingRequest]);
 
@@ -465,6 +469,7 @@ export function useScreenMirror() {
     deviceName,
     platform,
     isConnected,
+    isSearching,
     captureSupported,
     availableDevices,
     selectedDeviceId,
@@ -478,6 +483,7 @@ export function useScreenMirror() {
     setStatusNote,
     localStream,
     remoteStream,
+    refreshDevices,
     updateDeviceName,
     startShareScreen,
     stopMirroring,

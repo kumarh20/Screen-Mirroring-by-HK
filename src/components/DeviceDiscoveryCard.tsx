@@ -1,4 +1,4 @@
-import { Check, Laptop, Pencil, Smartphone, X } from 'lucide-react';
+import { Check, Laptop, Pencil, RefreshCw, Smartphone, X } from 'lucide-react';
 import { FormEvent, useState } from 'react';
 import type { DeviceInfo, DevicePlatform } from '../types';
 
@@ -6,10 +6,12 @@ interface DeviceDiscoveryCardProps {
   myDeviceName: string;
   myPlatform: DevicePlatform;
   isConnected: boolean;
+  isSearching: boolean;
   devices: DeviceInfo[];
   selectedDeviceId: string | null;
   onSelectDevice: (id: string) => void;
   onRenameDevice: (name: string) => void;
+  onRefreshDevices: () => void;
 }
 
 function PlatformIcon({ platform, selected }: { platform: DevicePlatform; selected: boolean }) {
@@ -24,10 +26,12 @@ export function DeviceDiscoveryCard({
   myDeviceName,
   myPlatform,
   isConnected,
+  isSearching,
   devices,
   selectedDeviceId,
   onSelectDevice,
   onRenameDevice,
+  onRefreshDevices,
 }: DeviceDiscoveryCardProps) {
   const [editing, setEditing] = useState(false);
   const [draftName, setDraftName] = useState(myDeviceName);
@@ -106,25 +110,41 @@ export function DeviceDiscoveryCard({
 
       {/* Discovery list section */}
       <div className="p-5">
-        <div className="flex items-center justify-between gap-3 mb-3">
-          <h3 className="text-[14px] font-semibold text-slate-800">
-            Available Device (<span className="font-mono-tabular">{devices.length}</span>)
-          </h3>
-          <span className="text-[12px] text-[#64748B]">
-            {isConnected ? 'Connected' : 'Reconnecting...'}
-          </span>
+        <div className="flex items-center justify-between gap-2 mb-3">
+          <div>
+            <h3 className="text-[14px] font-semibold text-slate-800">
+              Available Device (<span className="font-mono-tabular">{devices.length}</span>)
+            </h3>
+            <p className="text-[12px] text-[#64748B]">
+              {isSearching
+                ? 'Searching for devices...'
+                : isConnected
+                ? 'Ready to connect'
+                : 'Connecting to network...'}
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={onRefreshDevices}
+            aria-label="Search again for nearby devices"
+            className="min-h-[44px] px-3.5 rounded-xl bg-[#F5F7FA] hover:bg-blue-50 text-[#3B82F6] text-[13px] font-semibold flex items-center gap-1.5 active:scale-[0.98] transition-all whitespace-nowrap shrink-0"
+          >
+            <RefreshCw className={`w-4 h-4 ${isSearching ? 'animate-spin' : ''}`} />
+            <span>Search Again</span>
+          </button>
         </div>
 
         {devices.length === 0 ? (
-          <div className="py-9 px-4 text-center">
+          <div className="py-8 px-4 text-center">
             <div className="mx-auto w-11 h-11 rounded-2xl bg-[#F5F7FA] flex items-center justify-center text-slate-400 mb-3">
               <Smartphone className="w-5 h-5" />
             </div>
             <p className="text-[14px] font-medium text-slate-700">
-              No other devices found yet
+              {isSearching ? 'Searching for devices...' : 'No other devices found yet'}
             </p>
             <p className="mt-1 text-[13px] text-[#64748B] max-w-xs mx-auto leading-relaxed">
-              Open this same web link on your second mobile browser to appear here automatically.
+              Open this same web link on your second mobile browser, then tap Search Again.
             </p>
           </div>
         ) : (
