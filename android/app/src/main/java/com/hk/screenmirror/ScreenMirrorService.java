@@ -216,7 +216,7 @@ public class ScreenMirrorService extends Service {
         running.set(true);
 
         try {
-            serverSocket = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"));
+            serverSocket = new ServerSocket(0, 4, InetAddress.getLoopbackAddress());
             int boundPort = serverSocket.getLocalPort();
 
             computeCaptureDimensions();
@@ -432,10 +432,11 @@ public class ScreenMirrorService extends Service {
                     clientOut.write((len >> 8) & 0xFF);
                     clientOut.write(len & 0xFF);
                 } else {
+                    long longLen = len & 0xFFFFFFFFL;
                     clientOut.write(0x82);
                     clientOut.write(127);
                     for (int i = 7; i >= 0; i--) {
-                        clientOut.write((len >> (8 * i)) & 0xFF);
+                        clientOut.write((int) ((longLen >>> (8 * i)) & 0xFF));
                     }
                 }
                 clientOut.write(data);

@@ -24,6 +24,7 @@ async function startServer() {
   const httpServer = http.createServer(app);
 
   const io = new Server(httpServer, {
+    destroyUpgrade: false,
     cors: {
       origin: '*',
       methods: ['GET', 'POST'],
@@ -251,7 +252,14 @@ async function startServer() {
 
   if (!isProd) {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: {
+          server: httpServer,
+          path: '/__vite_hmr',
+        },
+        watch: null,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
