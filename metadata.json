@@ -1,0 +1,6 @@
+{
+  "name": "Screen Mirror by HK",
+  "description": "Real-time mobile-to-mobile web screen mirroring using WebRTC and Socket.io.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
