@@ -179,11 +179,21 @@ export function useScreenMirror() {
   );
 
   useEffect(() => {
-    const socket = io({
+    const queryServer =
+      typeof window !== 'undefined'
+        ? new URLSearchParams(window.location.search).get('server')
+        : null;
+    const signalingUrl =
+      queryServer ||
+      (import.meta as unknown as { env?: { VITE_SIGNALING_URL?: string } }).env
+        ?.VITE_SIGNALING_URL ||
+      undefined;
+
+    const socket = io(signalingUrl, {
       transports: ['websocket', 'polling'],
       reconnection: true,
-      reconnectionAttempts: Infinity,
-      reconnectionDelay: 1000,
+      reconnectionAttempts: 5,
+      reconnectionDelay: 1500,
     });
     socketRef.current = socket;
 
@@ -194,6 +204,10 @@ export function useScreenMirror() {
         name: deviceNameRef.current,
         platform,
       });
+    });
+
+    socket.on('connect_error', () => {
+      setIsConnected(false);
     });
 
     socket.on('disconnect', () => {
