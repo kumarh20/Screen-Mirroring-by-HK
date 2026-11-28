@@ -1,0 +1,87 @@
+package com.hk.screenmirror;
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.media.projection.MediaProjectionManager;
+import android.os.Build;
+
+import androidx.activity.result.ActivityResult;
+
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.ActivityCallback;
+import com.getcapacitor.annotation.CapacitorPlugin;
+
+@CapacitorPlugin(name = "ScreenMirror")
+public class ScreenMirrorPlugin extends Plugin {
+
+    @PluginMethod
+    public void startCapture(PluginCall call) {
+        MediaProjectionManager mpm = (MediaProjectionManager)
+            getContext().getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+
+        if (mpm == null) {
+            call.reject("Screen capture (MediaProjection) is not supported on this device.");
+            return;
+        }
+
+        Intent captureIntent = mpm.createScreenCaptureIntent();
+        startActivityForResult(call, captureIntent, "onScreenCaptureResult");
+    }
+
+    @ActivityCallback
+    private void onScreenCaptureResult(PluginCall call, ActivityResult result) {
+        if (call == null) {
+            return;
+        }
+
+        if (result.getResultCode() != Activity.RESULT_OK || result.getData() == null) {
+            call.reject("Screen capture permission was denied or cancelled.");
+            return;
+        }
+
+        ScreenMirrorService.setServiceListener(new ScreenMirrorService.ServiceListener() {
+            @Override
+            public void onCaptureStarted(int port, int width, int height) {
+                JSObject payload = new JSObject();
+                payload.put("port", port);
+                payload.put("width", width);
+                payload.put("height", height);
+                call.resolve(payload);
+            }
+
+            @Override
+            public void onCaptureError(String message) {
+                call.reject(message);
+            }
+
+            @Override
+            public void onCaptureStopped() {
+                notifyListeners("captureStopped", new JSObject());
+            }
+        });
+
+        Intent serviceIntent = new Intent(getContext(), ScreenMirrorService.class);
+        serviceIntent.setAction(ScreenMirrorService.ACTION_START);
+        serviceIntent.putExtra(ScreenMirrorService.EXTRA_RESULT_CODE, result.getResultCode());
+        serviceIntent.putExtra(ScreenMirrorService.EXTRA_RESULT_DATA, result.getData());
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            getContext().startForegroundService(serviceIntent);
+        } else {
+            getContext().startService(serviceIntent);
+        }
+    }
+
+    @PluginMethod
+    public void stopCapture(PluginCall call) {
+        ScreenMirrorService.setServiceListener(null);
+        Intent stopIntent = new Intent(getContext(), ScreenMirrorService.class);
+        stopIntent.setAction(ScreenMirrorService.ACTION_STOP);
+        getContext().startService(stopIntent);
+        call.resolve();
+    }
+}

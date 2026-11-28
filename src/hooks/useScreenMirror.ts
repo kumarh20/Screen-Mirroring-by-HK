@@ -1,4 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  isNativeAndroidApp,
+  startNativeAndroidScreenCapture,
+} from '../services/nativeScreenCapture';
 import { createSignalingClient, type SignalingClient } from '../services/signaling';
 import type {
   ActivePeer,
@@ -57,15 +61,73 @@ export function useScreenMirror() {
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
 
   const platform = useMemo(() => detectPlatform(), []);
+  const isNativeAndroid = useMemo(() => isNativeAndroidApp(), []);
 
-  const captureSupported = useMemo(() => {
-    if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
-    return (
-      window.isSecureContext &&
-      Boolean(navigator.mediaDevices) &&
-      typeof navigator.mediaDevices.getDisplayMedia === 'function'
-    );
-  }, []);
+  const captureStatus = useMemo(() => {
+    if (typeof window === 'undefined' || typeof navigator === 'undefined') {
+      return { supported: false, reason: 'Screen capture is unavailable in this environment.' };
+    }
+
+    if (isNativeAndroid) {
+      return { supported: true, reason: null as string | null };
+    }
+
+    if (!window.isSecureContext) {
+      return {
+        supported: false,
+        reason:
+          'Screen sharing requires HTTPS (or localhost). You can still receive a mirrored screen here.',
+      };
+    }
+
+    const legacyNavigator = navigator as Navigator & {
+      getDisplayMedia?: (constraints?: DisplayMediaStreamOptions) => Promise<MediaStream>;
+    };
+    const hasDisplayMedia =
+      (Boolean(navigator.mediaDevices) &&
+        typeof navigator.mediaDevices.getDisplayMedia === 'function') ||
+      typeof legacyNavigator.getDisplayMedia === 'function';
+
+    if (hasDisplayMedia) {
+      return { supported: true, reason: null as string | null };
+    }
+
+    const ua = navigator.userAgent || '';
+    const isInAppWebView =
+      /\bwv\b|FBAN|FBAV|Instagram|WhatsApp|Snapchat|Line\/|MicroMessenger/i.test(ua);
+
+    if (isInAppWebView) {
+      return {
+        supported: false,
+        reason:
+          'In-app browsers (WhatsApp, Instagram, Facebook) block screen capture. Open this link in your main browser—or use this device to receive a screen.',
+      };
+    }
+
+    if (platform === 'Android') {
+      return {
+        supported: false,
+        reason:
+          'Android mobile browsers (Chrome/Edge/Firefox) disable outgoing screen capture (getDisplayMedia) at the OS/browser level. You can still use this phone to receive a mirrored screen from a desktop or iOS Safari 16.4+.',
+      };
+    }
+
+    if (platform === 'iOS') {
+      return {
+        supported: false,
+        reason:
+          'This iOS browser restricts screen capture. On iPhone/iPad, open this link in Apple Safari (iOS 16.4+), or use this device to receive a mirrored screen.',
+      };
+    }
+
+    return {
+      supported: false,
+      reason:
+        'This browser does not support screen capture (getDisplayMedia). You can still use this device to receive a mirrored screen.',
+    };
+  }, [platform]);
+
+  const captureSupported = captureStatus.supported;
 
   const signalingRef = useRef<SignalingClient | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
@@ -75,6 +137,7 @@ export function useScreenMirror() {
   const deviceNameRef = useRef<string>(deviceName);
   const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
   const searchTimerRef = useRef<number | null>(null);
+  const stopNativeCaptureRef = useRef<(() => Promise<void>) | null>(null);
 
   useEffect(() => {
     deviceNameRef.current = deviceName;
@@ -115,6 +178,12 @@ export function useScreenMirror() {
         track.stop();
       });
       localStreamRef.current = null;
+    }
+
+    if (stopNativeCaptureRef.current) {
+      const stopFn = stopNativeCaptureRef.current;
+      stopNativeCaptureRef.current = null;
+      void stopFn();
     }
 
     setLocalStream(null);
@@ -389,6 +458,37 @@ export function useScreenMirror() {
       return;
     }
 
+    if (isNativeAndroid) {
+      try {
+        const { stream, stopNative } = await startNativeAndroidScreenCapture(() => {
+          const peer = activePeerRef.current;
+          if (peer) {
+            signalingRef.current?.stopMirror(peer.id);
+          }
+          resetToIdle('Screen sharing stopped.');
+        });
+
+        stopNativeCaptureRef.current = stopNative;
+        localStreamRef.current = stream;
+        setLocalStream(stream);
+
+        setActivePeer({ id: targetDevice.id, name: targetDevice.name });
+        setSessionState('waiting');
+        signalingRef.current?.sendMirrorRequest(targetDevice.id);
+      } catch (err) {
+        cleanupWebRTC();
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/denied|cancelled/i.test(msg)) {
+          setErrorMessage(
+            'Screen capture permission was denied or cancelled. Tap Allow / Start now when Android asks to capture your screen.'
+          );
+        } else {
+          setErrorMessage(msg || 'Unable to start native Android screen capture.');
+        }
+      }
+      return;
+    }
+
     if (!window.isSecureContext) {
       setErrorMessage(
         'Screen sharing requires an HTTPS connection (or localhost). Open this app over HTTPS on your mobile browser to share your screen.'
@@ -396,19 +496,28 @@ export function useScreenMirror() {
       return;
     }
 
-    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+    const legacyNavigator = navigator as Navigator & {
+      getDisplayMedia?: (constraints?: DisplayMediaStreamOptions) => Promise<MediaStream>;
+    };
+    const getDisplayMediaFn =
+      navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === 'function'
+        ? navigator.mediaDevices.getDisplayMedia.bind(navigator.mediaDevices)
+        : typeof legacyNavigator.getDisplayMedia === 'function'
+        ? legacyNavigator.getDisplayMedia.bind(legacyNavigator)
+        : null;
+
+    if (!getDisplayMediaFn) {
       setErrorMessage(
-        'Your current mobile browser does not support web screen capture (getDisplayMedia). On iPhone/iPad, use iOS Safari 16.4+ or receive screens from another device.'
+        captureStatus.reason ||
+          'This mobile browser restricts outgoing screen capture. You can still use it to receive a mirrored screen.'
       );
       return;
     }
 
     try {
       // Must be invoked directly from the user click handler for mobile browser gesture compliance
-      const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: {
-          frameRate: { ideal: 30, max: 60 },
-        },
+      const stream = await getDisplayMediaFn({
+        video: true,
         audio: false,
       });
 
@@ -438,7 +547,8 @@ export function useScreenMirror() {
         );
       } else if (error?.name === 'NotSupportedError' || error?.name === 'TypeError') {
         setErrorMessage(
-          'Screen capture is restricted on this mobile browser or OS version. You can still select this device from another browser to receive a mirrored screen.'
+          captureStatus.reason ||
+            'Screen capture is restricted on this mobile browser or OS version. You can still select this device from another browser to receive a mirrored screen.'
         );
       } else if (error?.name === 'AbortError') {
         setErrorMessage('Screen selection was cancelled.');
@@ -446,7 +556,14 @@ export function useScreenMirror() {
         setErrorMessage('Unable to start screen capture on this device.');
       }
     }
-  }, [availableDevices, cleanupWebRTC, resetToIdle, selectedDeviceId]);
+  }, [
+    availableDevices,
+    captureStatus.reason,
+    cleanupWebRTC,
+    isNativeAndroid,
+    resetToIdle,
+    selectedDeviceId,
+  ]);
 
   const acceptIncoming = useCallback(() => {
     if (!incomingRequest) return;
@@ -471,6 +588,7 @@ export function useScreenMirror() {
     isConnected,
     isSearching,
     captureSupported,
+    captureLimitationReason: captureStatus.reason,
     availableDevices,
     selectedDeviceId,
     setSelectedDeviceId,

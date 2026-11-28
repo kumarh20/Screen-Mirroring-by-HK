@@ -12,6 +12,7 @@ export default function App() {
     isConnected,
     isSearching,
     captureSupported,
+    captureLimitationReason,
     availableDevices,
     selectedDeviceId,
     setSelectedDeviceId,
@@ -39,16 +40,13 @@ export default function App() {
           <ConnectDeviceHeader />
 
           {/* Inline browser limitation notice when getDisplayMedia is unavailable */}
-          {!captureSupported && sessionState === 'idle' && (
+          {!captureSupported && captureLimitationReason && sessionState === 'idle' && (
             <div
               role="note"
               className="rounded-2xl bg-amber-50 border border-amber-200/80 px-4 py-3 flex items-start gap-3 text-[13px] text-amber-900"
             >
               <Info className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-              <p className="leading-relaxed">
-                This mobile browser restricts outgoing web screen capture. You can still use this device to{' '}
-                <span className="font-semibold">receive</span> a mirrored screen from another browser.
-              </p>
+              <p className="leading-relaxed">{captureLimitationReason}</p>
             </div>
           )}
 

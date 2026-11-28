@@ -42,13 +42,10 @@ interface PresencePayload {
 }
 
 function getAppScopeHash(): string {
-  const raw = `${window.location.origin}${window.location.pathname.replace(/\/+$/, '')}`;
-  let hash = 2166136261;
-  for (let i = 0; i < raw.length; i++) {
-    hash ^= raw.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return (hash >>> 0).toString(16).padStart(8, '0');
+  const customScope =
+    (import.meta as unknown as { env?: { VITE_MIRROR_SCOPE?: string } }).env
+      ?.VITE_MIRROR_SCOPE || '';
+  return customScope.trim() || 'hk-screen-mirror-v1';
 }
 
 async function hasBackendSignaling(explicitUrl?: string): Promise<boolean> {

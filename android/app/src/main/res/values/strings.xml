@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Screen Mirror by HK</string>
+    <string name="title_activity_main">Screen Mirror by HK</string>
+    <string name="package_name">com.hk.screenmirror</string>
+    <string name="custom_url_scheme">com.hk.screenmirror</string>
+</resources>
