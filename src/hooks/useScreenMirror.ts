@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  isNativeAndroidApp,
+  isNativeMobileApp,
   startNativeAndroidScreenCapture,
 } from '../services/nativeScreenCapture';
 import { createSignalingClient, type SignalingClient } from '../services/signaling';
@@ -13,9 +13,20 @@ import type {
 } from '../types';
 
 const ICE_SERVERS: RTCConfiguration = {
+  iceCandidatePoolSize: 4,
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
+    {
+      urls: [
+        'stun:openrelay.metered.ca:80',
+        'turn:openrelay.metered.ca:80',
+        'turn:openrelay.metered.ca:443',
+        'turn:openrelay.metered.ca:443?transport=tcp',
+      ],
+      username: 'openrelayproject',
+      credential: 'openrelayproject',
+    },
   ],
 };
 
@@ -61,7 +72,7 @@ export function useScreenMirror() {
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
 
   const platform = useMemo(() => detectPlatform(), []);
-  const isNativeAndroid = useMemo(() => isNativeAndroidApp(), []);
+  const isNativeAndroid = useMemo(() => isNativeMobileApp(), []);
 
   const captureStatus = useMemo(() => {
     if (typeof window === 'undefined' || typeof navigator === 'undefined') {
@@ -225,9 +236,10 @@ export function useScreenMirror() {
 
       const pc = new RTCPeerConnection(ICE_SERVERS);
       pcRef.current = pc;
+      let iceRetried = false;
 
       pc.onicecandidate = (event) => {
-        if (event.candidate) {
+        if (event.candidate && event.candidate.candidate) {
           signalingRef.current?.sendIceCandidate(peerId, event.candidate.toJSON());
         }
       };
@@ -244,7 +256,28 @@ export function useScreenMirror() {
 
       pc.oniceconnectionstatechange = () => {
         const state = pc.iceConnectionState;
-        if (state === 'failed' || state === 'closed') {
+        if (state === 'connected' || state === 'completed') {
+          iceRetried = false;
+          return;
+        }
+        if (state === 'failed') {
+          if (!iceRetried && sessionStateRef.current === 'sharing') {
+            iceRetried = true;
+            try {
+              pc.restartIce();
+              return;
+            } catch {
+              // fall through to close
+            }
+          }
+          if (sessionStateRef.current !== 'idle') {
+            signalingRef.current?.stopMirror(peerId);
+            setErrorMessage(
+              'WebRTC peer connection could not reach the other device across networks. Check internet/Wi-Fi and try again.'
+            );
+            resetToIdle();
+          }
+        } else if (state === 'closed') {
           if (sessionStateRef.current !== 'idle') {
             signalingRef.current?.stopMirror(peerId);
             resetToIdle('Peer connection closed.');
@@ -377,6 +410,7 @@ export function useScreenMirror() {
       },
       onIceCandidate: async (payload) => {
         if (!mounted) return;
+        if (!payload?.candidate?.candidate) return;
         try {
           const pc = pcRef.current;
           if (!pc || !pc.remoteDescription) {

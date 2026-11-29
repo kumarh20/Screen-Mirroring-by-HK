@@ -32,18 +32,8 @@ import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.IntentCompat;
 
-import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.io.OutputStream;
-import java.net.InetAddress;
-import java.net.ServerSocket;
-import java.net.Socket;
 import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class ScreenMirrorService extends Service {
@@ -55,10 +45,10 @@ public class ScreenMirrorService extends Service {
 
     private static final String CHANNEL_ID = "screen_mirror_capture";
     private static final int NOTIFICATION_ID = 4001;
-    private static final String WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
     public interface ServiceListener {
-        void onCaptureStarted(int port, int width, int height);
+        void onCaptureStarted(int width, int height);
+        void onFrame(String base64Jpeg, int width, int height);
         void onCaptureError(String message);
         void onCaptureStopped();
     }
@@ -71,7 +61,6 @@ public class ScreenMirrorService extends Service {
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean running = new AtomicBoolean(false);
-    private final Object wsLock = new Object();
 
     private HandlerThread captureThread;
     private Handler captureHandler;
@@ -80,16 +69,9 @@ public class ScreenMirrorService extends Service {
     private VirtualDisplay virtualDisplay;
     private ImageReader imageReader;
 
-    private ServerSocket serverSocket;
-    private Thread serverThread;
-    private Socket clientSocket;
-    private OutputStream clientOut;
-
-    private int captureWidth = 720;
-    private int captureHeight = 1280;
+    private int captureWidth = 540;
+    private int captureHeight = 960;
     private long lastFrameMs = 0L;
-    private volatile byte[] lastJpegBytes = null;
-    private volatile boolean isSendingFrame = false;
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
@@ -177,26 +159,23 @@ public class ScreenMirrorService extends Service {
     private void computeCaptureDimensions() {
         int rawW = 1080;
         int rawH = 1920;
-        int density = DisplayMetrics.DENSITY_DEFAULT;
 
         WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
         if (wm != null) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 WindowMetrics metrics = wm.getMaximumWindowMetrics();
                 Rect bounds = metrics.getBounds();
-                rawW = Math.max(1, bounds.width());
-                rawH = Math.max(1, bounds.height());
-                density = getResources().getDisplayMetrics().densityDpi;
+                rawW = Math.max(2, bounds.width());
+                rawH = Math.max(2, bounds.height());
             } else {
                 DisplayMetrics dm = new DisplayMetrics();
                 wm.getDefaultDisplay().getRealMetrics(dm);
-                rawW = Math.max(1, dm.widthPixels);
-                rawH = Math.max(1, dm.heightPixels);
-                density = dm.densityDpi;
+                rawW = Math.max(2, dm.widthPixels);
+                rawH = Math.max(2, dm.heightPixels);
             }
         }
 
-        int maxDim = 960;
+        int maxDim = 720;
         float scale = 1.0f;
         int largest = Math.max(rawW, rawH);
         if (largest > maxDim) {
@@ -207,20 +186,12 @@ public class ScreenMirrorService extends Service {
         captureHeight = Math.max(2, ((int) (rawH * scale)) & ~1);
     }
 
-    private int getScreenDensityDpi() {
-        return getResources().getDisplayMetrics().densityDpi;
-    }
-
     private void startCapturePipeline(int resultCode, Intent resultData) {
         stopCaptureResourcesOnly();
         running.set(true);
 
         try {
-            serverSocket = new ServerSocket(0, 4, InetAddress.getLoopbackAddress());
-            int boundPort = serverSocket.getLocalPort();
-
             computeCaptureDimensions();
-            startWebSocketServerThread();
 
             captureThread = new HandlerThread("ScreenCaptureThread");
             captureThread.start();
@@ -264,15 +235,17 @@ public class ScreenMirrorService extends Service {
                     if (image == null) return;
 
                     long now = System.currentTimeMillis();
-                    if (now - lastFrameMs < 45L || isSendingFrame) {
+                    if (now - lastFrameMs < 65L) {
                         return;
                     }
                     lastFrameMs = now;
 
-                    byte[] jpeg = encodeImageToJpeg(image);
-                    if (jpeg != null) {
-                        lastJpegBytes = jpeg;
-                        sendFrameAsync(jpeg);
+                    String base64Jpeg = encodeImageToBase64Jpeg(image);
+                    if (base64Jpeg != null) {
+                        ServiceListener listener = serviceListener;
+                        if (listener != null) {
+                            listener.onFrame(base64Jpeg, captureWidth, captureHeight);
+                        }
                     }
                 } catch (Exception ignored) {
                 } finally {
@@ -286,7 +259,7 @@ public class ScreenMirrorService extends Service {
                 "ScreenMirrorByHK",
                 captureWidth,
                 captureHeight,
-                getScreenDensityDpi(),
+                getResources().getDisplayMetrics().densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 imageReader.getSurface(),
                 null,
@@ -295,7 +268,7 @@ public class ScreenMirrorService extends Service {
 
             ServiceListener listener = serviceListener;
             if (listener != null) {
-                mainHandler.post(() -> listener.onCaptureStarted(boundPort, captureWidth, captureHeight));
+                mainHandler.post(() -> listener.onCaptureStarted(captureWidth, captureHeight));
             }
         } catch (Exception e) {
             notifyError("Unable to start screen capture service: " + e.getMessage());
@@ -304,164 +277,40 @@ public class ScreenMirrorService extends Service {
     }
 
     @Nullable
-    private byte[] encodeImageToJpeg(Image image) {
+    private String encodeImageToBase64Jpeg(Image image) {
         Image.Plane[] planes = image.getPlanes();
         if (planes == null || planes.length == 0) return null;
 
+        int imgWidth = image.getWidth();
+        int imgHeight = image.getHeight();
         ByteBuffer buffer = planes[0].getBuffer();
+        buffer.rewind();
+
         int pixelStride = planes[0].getPixelStride();
         int rowStride = planes[0].getRowStride();
-        int rowPadding = rowStride - pixelStride * captureWidth;
+        if (pixelStride <= 0) return null;
+
+        int rowPadding = Math.max(0, rowStride - pixelStride * imgWidth);
+        int bitmapWidth = imgWidth + (rowPadding / pixelStride);
 
         Bitmap rawBitmap = Bitmap.createBitmap(
-            captureWidth + rowPadding / pixelStride,
-            captureHeight,
+            bitmapWidth,
+            imgHeight,
             Bitmap.Config.ARGB_8888
         );
         rawBitmap.copyPixelsFromBuffer(buffer);
 
-        Bitmap cropped = Bitmap.createBitmap(rawBitmap, 0, 0, captureWidth, captureHeight);
+        Bitmap cropped = (bitmapWidth == imgWidth)
+            ? rawBitmap
+            : Bitmap.createBitmap(rawBitmap, 0, 0, imgWidth, imgHeight);
         if (cropped != rawBitmap) {
             rawBitmap.recycle();
         }
 
-        ByteArrayOutputStream baos = new ByteArrayOutputStream(32768);
-        cropped.compress(Bitmap.CompressFormat.JPEG, 68, baos);
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(24576);
+        cropped.compress(Bitmap.CompressFormat.JPEG, 58, baos);
         cropped.recycle();
-        return baos.toByteArray();
-    }
-
-    private void startWebSocketServerThread() {
-        serverThread = new Thread(() -> {
-            while (running.get() && serverSocket != null && !serverSocket.isClosed()) {
-                try {
-                    Socket accepted = serverSocket.accept();
-                    accepted.setTcpNoDelay(true);
-                    handleWebSocketClient(accepted);
-                } catch (IOException ignored) {
-                    if (!running.get()) break;
-                }
-            }
-        }, "ScreenMirrorWsServer");
-        serverThread.start();
-    }
-
-    private void handleWebSocketClient(Socket socket) {
-        try {
-            InputStream in = socket.getInputStream();
-            BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
-            String line;
-            String wsKey = null;
-
-            while ((line = reader.readLine()) != null && !line.isEmpty()) {
-                int colonIdx = line.indexOf(':');
-                if (colonIdx > 0) {
-                    String header = line.substring(0, colonIdx).trim();
-                    if ("Sec-WebSocket-Key".equalsIgnoreCase(header)) {
-                        wsKey = line.substring(colonIdx + 1).trim();
-                    }
-                }
-            }
-
-            if (wsKey == null) {
-                socket.close();
-                return;
-            }
-
-            MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
-            byte[] digest = sha1.digest((wsKey + WS_GUID).getBytes(StandardCharsets.UTF_8));
-            String acceptKey = Base64.encodeToString(digest, Base64.NO_WRAP);
-
-            OutputStream out = socket.getOutputStream();
-            String handshake =
-                "HTTP/1.1 101 Switching Protocols\r\n" +
-                "Upgrade: websocket\r\n" +
-                "Connection: Upgrade\r\n" +
-                "Sec-WebSocket-Accept: " + acceptKey + "\r\n\r\n";
-            out.write(handshake.getBytes(StandardCharsets.UTF_8));
-            out.flush();
-
-            synchronized (wsLock) {
-                closeClientSocketLocked();
-                clientSocket = socket;
-                clientOut = out;
-            }
-
-            byte[] initialFrame = lastJpegBytes;
-            if (initialFrame != null) {
-                sendBinaryFrame(initialFrame);
-            }
-
-            // Keep reading until client closes or disconnects
-            byte[] buf = new byte[1024];
-            while (running.get() && in.read(buf) != -1) {
-                // ignore incoming control payloads
-            }
-        } catch (Exception ignored) {
-        } finally {
-            synchronized (wsLock) {
-                if (clientSocket == socket) {
-                    closeClientSocketLocked();
-                }
-            }
-        }
-    }
-
-    private void sendFrameAsync(byte[] jpegBytes) {
-        isSendingFrame = true;
-        try {
-            sendBinaryFrame(jpegBytes);
-        } finally {
-            isSendingFrame = false;
-        }
-    }
-
-    private void sendBinaryFrame(byte[] data) {
-        synchronized (wsLock) {
-            if (clientOut == null || clientSocket == null || clientSocket.isClosed()) {
-                return;
-            }
-            try {
-                int len = data.length;
-                if (len <= 125) {
-                    clientOut.write(0x82);
-                    clientOut.write(len);
-                } else if (len <= 65535) {
-                    clientOut.write(0x82);
-                    clientOut.write(126);
-                    clientOut.write((len >> 8) & 0xFF);
-                    clientOut.write(len & 0xFF);
-                } else {
-                    long longLen = len & 0xFFFFFFFFL;
-                    clientOut.write(0x82);
-                    clientOut.write(127);
-                    for (int i = 7; i >= 0; i--) {
-                        clientOut.write((int) ((longLen >>> (8 * i)) & 0xFF));
-                    }
-                }
-                clientOut.write(data);
-                clientOut.flush();
-            } catch (IOException e) {
-                closeClientSocketLocked();
-            }
-        }
-    }
-
-    private void closeClientSocketLocked() {
-        if (clientOut != null) {
-            try {
-                clientOut.close();
-            } catch (IOException ignored) {
-            }
-            clientOut = null;
-        }
-        if (clientSocket != null) {
-            try {
-                clientSocket.close();
-            } catch (IOException ignored) {
-            }
-            clientSocket = null;
-        }
+        return Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
     }
 
     private void stopCaptureResourcesOnly() {
@@ -495,17 +344,6 @@ public class ScreenMirrorService extends Service {
             captureThread = null;
             captureHandler = null;
         }
-        synchronized (wsLock) {
-            closeClientSocketLocked();
-        }
-        if (serverSocket != null) {
-            try {
-                serverSocket.close();
-            } catch (IOException ignored) {
-            }
-            serverSocket = null;
-        }
-        lastJpegBytes = null;
     }
 
     private void stopSelfAndCleanup(boolean notifyStopped) {

@@ -45,12 +45,21 @@ public class ScreenMirrorPlugin extends Plugin {
 
         ScreenMirrorService.setServiceListener(new ScreenMirrorService.ServiceListener() {
             @Override
-            public void onCaptureStarted(int port, int width, int height) {
+            public void onCaptureStarted(int width, int height) {
                 JSObject payload = new JSObject();
-                payload.put("port", port);
+                payload.put("mode", "events");
                 payload.put("width", width);
                 payload.put("height", height);
                 call.resolve(payload);
+            }
+
+            @Override
+            public void onFrame(String base64Jpeg, int width, int height) {
+                JSObject frameData = new JSObject();
+                frameData.put("frame", base64Jpeg);
+                frameData.put("width", width);
+                frameData.put("height", height);
+                notifyListeners("screenFrame", frameData);
             }
 
             @Override

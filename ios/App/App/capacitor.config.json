@@ -1,0 +1,13 @@
+{
+	"appId": "com.hk.screenmirror",
+	"appName": "Screen Mirror by HK",
+	"webDir": "dist",
+	"server": {
+		"androidScheme": "https",
+		"cleartext": true
+	},
+	"android": {
+		"allowMixedContent": true
+	},
+	"packageClassList": []
+}

@@ -21,6 +21,7 @@ export function ActiveMirrorView({
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
   const playerContainerRef = useRef<HTMLDivElement | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [needsManualPlay, setNeedsManualPlay] = useState(false);
 
   useEffect(() => {
     if (localVideoRef.current && localStream) {
@@ -32,9 +33,10 @@ export function ActiveMirrorView({
     const videoEl = remoteVideoRef.current;
     if (videoEl && remoteStream) {
       videoEl.srcObject = remoteStream;
-      videoEl.play().catch(() => {
-        // Autoplay fallback handled by muted + playsInline
-      });
+      videoEl
+        .play()
+        .then(() => setNeedsManualPlay(false))
+        .catch(() => setNeedsManualPlay(true));
     }
   }, [remoteStream]);
 
@@ -162,15 +164,37 @@ export function ActiveMirrorView({
       </div>
 
       {/* Main video stage */}
-      <div className="flex-1 min-h-0 flex items-center justify-center p-2 sm:p-4">
+      <div className="relative flex-1 min-h-0 flex items-center justify-center p-2 sm:p-4">
         {remoteStream ? (
-          <video
-            ref={remoteVideoRef}
-            autoPlay
-            playsInline
-            muted
-            className="w-full h-full object-contain rounded-lg"
-          />
+          <>
+            <video
+              ref={remoteVideoRef}
+              autoPlay
+              playsInline
+              muted
+              onLoadedMetadata={() => {
+                remoteVideoRef.current
+                  ?.play()
+                  .then(() => setNeedsManualPlay(false))
+                  .catch(() => setNeedsManualPlay(true));
+              }}
+              className="w-full h-full object-contain rounded-lg"
+            />
+            {needsManualPlay && (
+              <button
+                type="button"
+                onClick={() => {
+                  remoteVideoRef.current
+                    ?.play()
+                    .then(() => setNeedsManualPlay(false))
+                    .catch(() => {});
+                }}
+                className="absolute px-5 py-3 rounded-2xl bg-[#3B82F6] text-white text-[15px] font-semibold shadow-lg"
+              >
+                Tap to Play Stream
+              </button>
+            )}
+          </>
         ) : (
           <div className="text-center px-6">
             <p className="text-[15px] font-medium text-white">
