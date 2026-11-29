@@ -66,5 +66,9 @@
 	</array>
 	<key>UIViewControllerBasedStatusBarAppearance</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>Used by WebRTC for real-time screen mirroring sessions.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Used by WebRTC during live screen mirroring connections.</string>
 </dict>
 </plist>

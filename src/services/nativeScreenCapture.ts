@@ -82,11 +82,17 @@ export async function startNativeAndroidScreenCapture(
   let stopListenerHandle: PluginListenerHandle | null = null;
   let frameListenerHandle: PluginListenerHandle | null = null;
   let keepAliveTimer: number | null = null;
+  let rafId: number | null = null;
   let decoding = false;
 
   const stopNative = async () => {
     if (stopped) return;
     stopped = true;
+
+    if (rafId !== null) {
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
+    }
 
     if (keepAliveTimer !== null) {
       window.clearInterval(keepAliveTimer);
@@ -184,21 +190,47 @@ export async function startNativeAndroidScreenCapture(
     };
   }
 
+  let lastTick = 0;
+  let pulseToggle = false;
+
+  const tickCanvas = (now: number) => {
+    if (stopped) return;
+    if (now - lastTick >= 150) {
+      lastTick = now;
+      if (hasReceivedFrame && bufferCtx) {
+        ctx.drawImage(frameBufferCanvas, 0, 0);
+      } else {
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(0, 0, width, height);
+      }
+      // Subtle 1px toggle keeps iOS WKWebView captureStream from pausing on static screens
+      pulseToggle = !pulseToggle;
+      ctx.fillStyle = pulseToggle ? 'rgba(15,23,42,0.02)' : 'rgba(15,23,42,0.03)';
+      ctx.fillRect(0, 0, 1, 1);
+    }
+    rafId = window.requestAnimationFrame(tickCanvas);
+  };
+  rafId = window.requestAnimationFrame(tickCanvas);
+
   keepAliveTimer = window.setInterval(() => {
     if (stopped || !bufferCtx) return;
     if (hasReceivedFrame) {
       ctx.drawImage(frameBufferCanvas, 0, 0);
-    } else {
-      ctx.fillStyle = '#0f172a';
-      ctx.fillRect(0, 0, width, height);
     }
-  }, 300);
+  }, 250);
+
+  if (typeof canvas.captureStream !== 'function') {
+    if (rafId !== null) window.cancelAnimationFrame(rafId);
+    await stopNative();
+    throw new Error('This iOS version does not support canvas.captureStream for WebRTC.');
+  }
 
   const stream = canvas.captureStream(15);
   const [videoTrack] = stream.getVideoTracks();
   if (videoTrack) {
     const origStop = videoTrack.stop.bind(videoTrack);
     videoTrack.stop = () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
       origStop();
       void stopNative();
     };
