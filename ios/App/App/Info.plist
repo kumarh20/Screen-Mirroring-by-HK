@@ -70,5 +70,9 @@
 	<string>Used by WebRTC for real-time screen mirroring sessions.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Used by WebRTC during live screen mirroring connections.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
 </dict>
 </plist>

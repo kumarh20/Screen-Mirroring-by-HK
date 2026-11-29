@@ -122,6 +122,13 @@ export async function startNativeAndroidScreenCapture(
     await ScreenMirror.stopCapture().catch(() => {});
   };
 
+  let pulseToggle = false;
+  const drawPulsePixel = () => {
+    pulseToggle = !pulseToggle;
+    ctx.fillStyle = pulseToggle ? 'rgba(15,23,42,0.02)' : 'rgba(15,23,42,0.03)';
+    ctx.fillRect(0, 0, 1, 1);
+  };
+
   const drawDataUrlOrBlob = async (source: Blob | string) => {
     if (stopped || decoding) return;
     decoding = true;
@@ -131,6 +138,7 @@ export async function startNativeAndroidScreenCapture(
         if (!stopped) {
           ctx.drawImage(bitmap, 0, 0, width, height);
           bufferCtx?.drawImage(bitmap, 0, 0, width, height);
+          drawPulsePixel();
           hasReceivedFrame = true;
         }
         bitmap.close();
@@ -142,6 +150,7 @@ export async function startNativeAndroidScreenCapture(
             if (!stopped) {
               ctx.drawImage(img, 0, 0, width, height);
               bufferCtx?.drawImage(img, 0, 0, width, height);
+              drawPulsePixel();
               hasReceivedFrame = true;
             }
             if (source instanceof Blob) URL.revokeObjectURL(url);
@@ -191,7 +200,6 @@ export async function startNativeAndroidScreenCapture(
   }
 
   let lastTick = 0;
-  let pulseToggle = false;
 
   const tickCanvas = (now: number) => {
     if (stopped) return;
@@ -203,10 +211,7 @@ export async function startNativeAndroidScreenCapture(
         ctx.fillStyle = '#0f172a';
         ctx.fillRect(0, 0, width, height);
       }
-      // Subtle 1px toggle keeps iOS WKWebView captureStream from pausing on static screens
-      pulseToggle = !pulseToggle;
-      ctx.fillStyle = pulseToggle ? 'rgba(15,23,42,0.02)' : 'rgba(15,23,42,0.03)';
-      ctx.fillRect(0, 0, 1, 1);
+      drawPulsePixel();
     }
     rafId = window.requestAnimationFrame(tickCanvas);
   };
@@ -217,6 +222,7 @@ export async function startNativeAndroidScreenCapture(
     if (hasReceivedFrame) {
       ctx.drawImage(frameBufferCanvas, 0, 0);
     }
+    drawPulsePixel();
   }, 250);
 
   if (typeof canvas.captureStream !== 'function') {
