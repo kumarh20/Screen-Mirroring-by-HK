@@ -136,7 +136,7 @@ export function useScreenMirror() {
       reason:
         'This browser does not support screen capture (getDisplayMedia). You can still use this device to receive a mirrored screen.',
     };
-  }, [platform]);
+  }, [platform, isNativeAndroid]);
 
   const captureSupported = captureStatus.supported;
 
@@ -230,6 +230,9 @@ export function useScreenMirror() {
 
   const createPeerConnection = useCallback(
     (peerId: string) => {
+      if (typeof RTCPeerConnection === 'undefined') {
+        throw new Error('WebRTC is not supported in this browser.');
+      }
       if (pcRef.current) {
         pcRef.current.close();
       }

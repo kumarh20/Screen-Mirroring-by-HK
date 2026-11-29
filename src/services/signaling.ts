@@ -1,6 +1,6 @@
-import mqtt, { MqttClient } from 'mqtt';
 import { io, Socket } from 'socket.io-client';
 import type { DeviceInfo, DevicePlatform } from '../types';
+import { BrowserMqttClient } from './mqttWebSocket';
 
 export interface SignalingHandlers {
   onConnect: (selfId: string) => void;
@@ -136,6 +136,10 @@ const MQTT_BROKERS = [
   'wss://broker.hivemq.com:8884/mqtt',
 ];
 
+interface TrackedPeer extends PresencePayload {
+  receivedAt: number;
+}
+
 function createMqttSignaling(
   initialName: string,
   initialPlatform: DevicePlatform,
@@ -154,28 +158,24 @@ function createMqttSignaling(
   let currentBusy = false;
   let disposed = false;
   let brokerIdx = 0;
-  let client: MqttClient | null = null;
+  let client: BrowserMqttClient | null = null;
   let heartbeatTimer: number | null = null;
   let pruneTimer: number | null = null;
+  let reconnectTimer: number | null = null;
 
-  const peers = new Map<string, PresencePayload>();
+  const peers = new Map<string, TrackedPeer>();
 
   const emitDevices = () => {
     const now = Date.now();
-    let changed = false;
     for (const [id, rec] of peers.entries()) {
-      if (now - rec.ts > 40000) {
+      if (now - rec.receivedAt > 45000) {
         peers.delete(id);
-        changed = true;
       }
     }
     const list: DeviceInfo[] = Array.from(peers.values())
       .sort((a, b) => a.name.localeCompare(b.name))
       .map(({ id, name, platform, busy }) => ({ id, name, platform, busy }));
     handlers.onDevicesList(list);
-    if (changed) {
-      // stale devices pruned silently
-    }
   };
 
   const publishPresence = () => {
@@ -204,16 +204,32 @@ function createMqttSignaling(
     );
   };
 
+  const scheduleReconnect = (delayMs: number, advanceBroker: boolean) => {
+    if (disposed || reconnectTimer !== null) return;
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = null;
+      if (disposed) return;
+      if (advanceBroker) brokerIdx += 1;
+      connectBroker(brokerIdx);
+    }, delayMs);
+  };
+
   const connectBroker = (idx: number) => {
     if (disposed) return;
-    const brokerUrl = MQTT_BROKERS[idx % MQTT_BROKERS.length];
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (client) {
+      client.end(true);
+      client = null;
+    }
 
-    const c = mqtt.connect(brokerUrl, {
+    const brokerUrl = MQTT_BROKERS[idx % MQTT_BROKERS.length];
+    const c = new BrowserMqttClient(brokerUrl, {
       clientId,
-      clean: true,
       keepalive: 25,
-      reconnectPeriod: 3000,
-      connectTimeout: 8000,
+      connectTimeoutMs: 6500,
       will: {
         topic: selfPresenceTopic,
         payload: '',
@@ -226,9 +242,11 @@ function createMqttSignaling(
     let connectedOnce = false;
 
     c.on('connect', () => {
+      if (disposed || client !== c) return;
       connectedOnce = true;
       handlers.onConnect(clientId);
-      c.subscribe([`${presenceTopicPrefix}+`, discoverTopic, selfSignalTopic], { qos: 1 }, () => {
+      c.subscribe([`${presenceTopicPrefix}+`, discoverTopic, selfSignalTopic], 1, () => {
+        if (disposed || client !== c) return;
         publishPresence();
         c.publish(discoverTopic, JSON.stringify({ fromId: clientId, ts: Date.now() }), {
           qos: 0,
@@ -238,22 +256,26 @@ function createMqttSignaling(
     });
 
     c.on('error', () => {
-      if (!connectedOnce && !disposed) {
-        c.end(true);
-        brokerIdx += 1;
-        if (brokerIdx < MQTT_BROKERS.length * 2) {
-          connectBroker(brokerIdx);
-        }
+      if (disposed || client !== c) return;
+      c.end(true);
+      client = null;
+      if (!connectedOnce) {
+        scheduleReconnect(250, true);
+      } else {
+        handlers.onDisconnect();
+        scheduleReconnect(2500, false);
       }
     });
 
-    c.on('offline', () => handlers.onDisconnect());
     c.on('close', () => {
-      if (!disposed) handlers.onDisconnect();
+      if (disposed || client !== c) return;
+      client = null;
+      handlers.onDisconnect();
+      scheduleReconnect(connectedOnce ? 2500 : 400, !connectedOnce);
     });
 
-    c.on('message', (topic, messageBuffer) => {
-      const raw = messageBuffer.toString();
+    c.on('message', (topic, raw) => {
+      if (disposed || client !== c) return;
 
       if (topic.startsWith(presenceTopicPrefix)) {
         const peerId = topic.slice(presenceTopicPrefix.length);
@@ -267,14 +289,16 @@ function createMqttSignaling(
 
         try {
           const parsed = JSON.parse(raw) as PresencePayload;
-          if (!parsed?.id || Date.now() - parsed.ts > 40000) {
-            // Clear stale retained device
+          if (!parsed?.id) return;
+          // Prune truly ancient orphaned retained presence (> 10 min)
+          if (typeof parsed.ts === 'number' && Math.abs(Date.now() - parsed.ts) > 600000) {
             peers.delete(peerId);
-            if (Date.now() - (parsed?.ts ?? 0) > 60000) {
-              c.publish(topic, '', { qos: 0, retain: true });
-            }
+            c.publish(topic, '', { qos: 0, retain: true });
           } else {
-            peers.set(peerId, parsed);
+            peers.set(peerId, {
+              ...parsed,
+              receivedAt: Date.now(),
+            });
           }
           emitDevices();
         } catch {
@@ -378,7 +402,7 @@ function createMqttSignaling(
         });
         emitDevices();
       } else {
-        client?.reconnect();
+        connectBroker(brokerIdx);
       }
     },
     setBusy: (busy) => {
@@ -412,12 +436,13 @@ function createMqttSignaling(
       disposed = true;
       window.removeEventListener('pagehide', handlePageHide);
       window.removeEventListener('beforeunload', handlePageHide);
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       if (heartbeatTimer !== null) window.clearInterval(heartbeatTimer);
       if (pruneTimer !== null) window.clearInterval(pruneTimer);
       if (client?.connected) {
         client.publish(selfPresenceTopic, '', { qos: 0, retain: true });
       }
-      client?.end(true);
+      client?.end(false);
       client = null;
     },
   };
