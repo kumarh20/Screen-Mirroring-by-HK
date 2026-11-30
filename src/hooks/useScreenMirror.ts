@@ -218,15 +218,22 @@ export function useScreenMirror() {
       if (!ctx) return;
       lockRef.current = true;
       try {
+        let drawnWithBitmap = false;
         if (source instanceof Blob && typeof createImageBitmap === 'function') {
-          const bitmap = await createImageBitmap(source);
-          if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-            canvas.width = bitmap.width;
-            canvas.height = bitmap.height;
+          try {
+            const bitmap = await createImageBitmap(source);
+            if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+              canvas.width = bitmap.width;
+              canvas.height = bitmap.height;
+            }
+            ctx.drawImage(bitmap, 0, 0);
+            bitmap.close();
+            drawnWithBitmap = true;
+          } catch {
+            // Fall back to Image element decoding on WebViews where Blob createImageBitmap fails
           }
-          ctx.drawImage(bitmap, 0, 0);
-          bitmap.close();
-        } else {
+        }
+        if (!drawnWithBitmap) {
           const url = source instanceof Blob ? URL.createObjectURL(source) : source;
           await new Promise<void>((resolve) => {
             const img = new Image();
@@ -706,6 +713,15 @@ export function useScreenMirror() {
             iceRetried = true;
             try {
               pc.restartIce();
+              void pc
+                .createOffer({ iceRestart: true })
+                .then((offer) => pc.setLocalDescription(offer))
+                .then(() => {
+                  if (pc.localDescription) {
+                    signalingRef.current?.sendOffer(peerId, pc.localDescription);
+                  }
+                })
+                .catch(() => {});
               return;
             } catch {
               // fall through to close

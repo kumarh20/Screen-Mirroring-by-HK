@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core';
 import { io, Socket } from 'socket.io-client';
 import type { DeviceInfo, DevicePlatform } from '../types';
 import { BrowserMqttClient } from './mqttWebSocket';
@@ -50,6 +51,7 @@ function getAppScopeHash(): string {
 
 async function hasBackendSignaling(explicitUrl?: string): Promise<boolean> {
   if (explicitUrl) return true;
+  if (Capacitor.isNativePlatform()) return false;
   try {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 1600);
