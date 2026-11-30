@@ -18,11 +18,13 @@ import android.media.Image;
 import android.media.ImageReader;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.util.Base64;
 import android.util.DisplayMetrics;
 import android.view.WindowManager;
@@ -45,6 +47,7 @@ public class ScreenMirrorService extends Service {
 
     private static final String CHANNEL_ID = "screen_mirror_capture";
     private static final int NOTIFICATION_ID = 4001;
+    private static final int VIRTUAL_MAX_DIM = 960;
 
     public interface ServiceListener {
         void onCaptureStarted(int width, int height);
@@ -54,13 +57,29 @@ public class ScreenMirrorService extends Service {
     }
 
     private static volatile ServiceListener serviceListener;
+    private static volatile boolean capturing = false;
+    private static volatile int targetMaxDim = 960;
+    private static volatile int jpegQuality = 76;
+    private static volatile long minFrameIntervalMs = 42L;
 
     public static void setServiceListener(@Nullable ServiceListener listener) {
         serviceListener = listener;
     }
 
+    public static boolean isCapturing() {
+        return capturing;
+    }
+
+    public static void setQuality(int maxDim, int quality, long intervalMs) {
+        targetMaxDim = Math.max(360, Math.min(VIRTUAL_MAX_DIM, maxDim));
+        jpegQuality = Math.max(35, Math.min(85, quality));
+        minFrameIntervalMs = Math.max(35L, Math.min(150L, intervalMs));
+    }
+
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicBoolean encoding = new AtomicBoolean(false);
+    private final ByteArrayOutputStream baos = new ByteArrayOutputStream(65536);
 
     private HandlerThread captureThread;
     private Handler captureHandler;
@@ -68,10 +87,31 @@ public class ScreenMirrorService extends Service {
     private MediaProjection.Callback projectionCallback;
     private VirtualDisplay virtualDisplay;
     private ImageReader imageReader;
+    private PowerManager.WakeLock wakeLock;
+    private WifiManager.WifiLock wifiLock;
 
     private int captureWidth = 540;
     private int captureHeight = 960;
     private long lastFrameMs = 0L;
+    private volatile String lastEncodedFrame = null;
+    private volatile int lastEncodedW = 540;
+    private volatile int lastEncodedH = 960;
+
+    private final Runnable staticRefreshRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!running.get() || captureHandler == null) return;
+            long now = System.currentTimeMillis();
+            if (lastEncodedFrame != null && now - lastFrameMs >= 900L) {
+                ServiceListener listener = serviceListener;
+                if (listener != null) {
+                    listener.onFrame(lastEncodedFrame, lastEncodedW, lastEncodedH);
+                }
+                lastFrameMs = now;
+            }
+            captureHandler.postDelayed(this, 500L);
+        }
+    };
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
@@ -96,12 +136,57 @@ public class ScreenMirrorService extends Service {
                 return START_NOT_STICKY;
             }
 
-            // Must enter foreground with mediaProjection type BEFORE getMediaProjection on Android 14+
+            // Reset quality to max adaptive preset at start
+            setQuality(960, 76, 42L);
             startForegroundWithNotification();
+            acquireLocks();
             startCapturePipeline(resultCode, resultData);
         }
 
         return START_NOT_STICKY;
+    }
+
+    private void acquireLocks() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null && wakeLock == null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ScreenMirrorByHK::CaptureWakeLock");
+                wakeLock.setReferenceCounted(false);
+                wakeLock.acquire(3 * 60 * 60 * 1000L);
+            }
+        } catch (Exception ignored) {
+        }
+
+        try {
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wm != null && wifiLock == null) {
+                int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                    ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                wifiLock = wm.createWifiLock(mode, "ScreenMirrorByHK::WifiLock");
+                wifiLock.setReferenceCounted(false);
+                wifiLock.acquire();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void releaseLocks() {
+        try {
+            if (wakeLock != null && wakeLock.isHeld()) {
+                wakeLock.release();
+            }
+        } catch (Exception ignored) {
+        }
+        wakeLock = null;
+
+        try {
+            if (wifiLock != null && wifiLock.isHeld()) {
+                wifiLock.release();
+            }
+        } catch (Exception ignored) {
+        }
+        wifiLock = null;
     }
 
     private void startForegroundWithNotification() {
@@ -175,11 +260,10 @@ public class ScreenMirrorService extends Service {
             }
         }
 
-        int maxDim = 720;
         float scale = 1.0f;
         int largest = Math.max(rawW, rawH);
-        if (largest > maxDim) {
-            scale = (float) maxDim / (float) largest;
+        if (largest > VIRTUAL_MAX_DIM) {
+            scale = (float) VIRTUAL_MAX_DIM / (float) largest;
         }
 
         captureWidth = Math.max(2, ((int) (rawW * scale)) & ~1);
@@ -189,6 +273,7 @@ public class ScreenMirrorService extends Service {
     private void startCapturePipeline(int resultCode, Intent resultData) {
         stopCaptureResourcesOnly();
         running.set(true);
+        capturing = true;
 
         try {
             computeCaptureDimensions();
@@ -224,7 +309,7 @@ public class ScreenMirrorService extends Service {
                 captureWidth,
                 captureHeight,
                 PixelFormat.RGBA_8888,
-                2
+                3
             );
 
             imageReader.setOnImageAvailableListener(reader -> {
@@ -235,17 +320,15 @@ public class ScreenMirrorService extends Service {
                     if (image == null) return;
 
                     long now = System.currentTimeMillis();
-                    if (now - lastFrameMs < 65L) {
+                    if (now - lastFrameMs < minFrameIntervalMs || !encoding.compareAndSet(false, true)) {
                         return;
                     }
-                    lastFrameMs = now;
 
-                    String base64Jpeg = encodeImageToBase64Jpeg(image);
-                    if (base64Jpeg != null) {
-                        ServiceListener listener = serviceListener;
-                        if (listener != null) {
-                            listener.onFrame(base64Jpeg, captureWidth, captureHeight);
-                        }
+                    try {
+                        lastFrameMs = now;
+                        encodeAndEmit(image);
+                    } finally {
+                        encoding.set(false);
                     }
                 } catch (Exception ignored) {
                 } finally {
@@ -266,6 +349,8 @@ public class ScreenMirrorService extends Service {
                 captureHandler
             );
 
+            captureHandler.postDelayed(staticRefreshRunnable, 600L);
+
             ServiceListener listener = serviceListener;
             if (listener != null) {
                 mainHandler.post(() -> listener.onCaptureStarted(captureWidth, captureHeight));
@@ -276,10 +361,9 @@ public class ScreenMirrorService extends Service {
         }
     }
 
-    @Nullable
-    private String encodeImageToBase64Jpeg(Image image) {
+    private void encodeAndEmit(Image image) {
         Image.Plane[] planes = image.getPlanes();
-        if (planes == null || planes.length == 0) return null;
+        if (planes == null || planes.length == 0) return;
 
         int imgWidth = image.getWidth();
         int imgHeight = image.getHeight();
@@ -288,7 +372,7 @@ public class ScreenMirrorService extends Service {
 
         int pixelStride = planes[0].getPixelStride();
         int rowStride = planes[0].getRowStride();
-        if (pixelStride <= 0) return null;
+        if (pixelStride <= 0) return;
 
         int rowPadding = Math.max(0, rowStride - pixelStride * imgWidth);
         int bitmapWidth = imgWidth + (rowPadding / pixelStride);
@@ -307,15 +391,47 @@ public class ScreenMirrorService extends Service {
             rawBitmap.recycle();
         }
 
-        ByteArrayOutputStream baos = new ByteArrayOutputStream(24576);
-        cropped.compress(Bitmap.CompressFormat.JPEG, 58, baos);
-        cropped.recycle();
-        return Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+        Bitmap finalBitmap = cropped;
+        int desiredMax = targetMaxDim;
+        int currentMax = Math.max(imgWidth, imgHeight);
+        int outW = imgWidth;
+        int outH = imgHeight;
+
+        if (desiredMax < currentMax) {
+            float ratio = (float) desiredMax / (float) currentMax;
+            outW = Math.max(2, ((int) (imgWidth * ratio)) & ~1);
+            outH = Math.max(2, ((int) (imgHeight * ratio)) & ~1);
+            finalBitmap = Bitmap.createScaledBitmap(cropped, outW, outH, true);
+            if (finalBitmap != cropped) {
+                cropped.recycle();
+            }
+        }
+
+        baos.reset();
+        finalBitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, baos);
+        finalBitmap.recycle();
+
+        String base64Jpeg = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+        if (base64Jpeg != null) {
+            lastEncodedFrame = base64Jpeg;
+            lastEncodedW = outW;
+            lastEncodedH = outH;
+            ServiceListener listener = serviceListener;
+            if (listener != null) {
+                listener.onFrame(base64Jpeg, outW, outH);
+            }
+        }
     }
 
     private void stopCaptureResourcesOnly() {
         running.set(false);
+        capturing = false;
+        encoding.set(false);
+        lastEncodedFrame = null;
 
+        if (captureHandler != null) {
+            captureHandler.removeCallbacksAndMessages(null);
+        }
         if (virtualDisplay != null) {
             virtualDisplay.release();
             virtualDisplay = null;
@@ -348,6 +464,7 @@ public class ScreenMirrorService extends Service {
 
     private void stopSelfAndCleanup(boolean notifyStopped) {
         stopCaptureResourcesOnly();
+        releaseLocks();
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
 
@@ -369,6 +486,7 @@ public class ScreenMirrorService extends Service {
     @Override
     public void onDestroy() {
         stopCaptureResourcesOnly();
+        releaseLocks();
         super.onDestroy();
     }
 

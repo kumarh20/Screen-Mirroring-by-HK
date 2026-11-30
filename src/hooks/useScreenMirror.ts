@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   isNativeMobileApp,
-  startNativeAndroidScreenCapture,
+  setNativeCaptureQuality,
+  startNativeDirectFrameStream,
+  type CaptureQualityOptions,
 } from '../services/nativeScreenCapture';
 import { createSignalingClient, type SignalingClient } from '../services/signaling';
 import type {
@@ -28,6 +30,20 @@ const ICE_SERVERS: RTCConfiguration = {
       credential: 'openrelayproject',
     },
   ],
+};
+
+type QualityTier = 'high' | 'medium' | 'low';
+
+const NATIVE_QUALITY_TIERS: Record<QualityTier, CaptureQualityOptions> = {
+  high: { maxDim: 960, quality: 76, intervalMs: 42 },
+  medium: { maxDim: 720, quality: 58, intervalMs: 65 },
+  low: { maxDim: 480, quality: 40, intervalMs: 110 },
+};
+
+const WEB_BITRATE_TIERS: Record<QualityTier, { maxBitrate: number; scaleDown: number }> = {
+  high: { maxBitrate: 3_500_000, scaleDown: 1 },
+  medium: { maxBitrate: 1_400_000, scaleDown: 1.25 },
+  low: { maxBitrate: 550_000, scaleDown: 1.75 },
 };
 
 function detectPlatform(): DevicePlatform {
@@ -70,16 +86,18 @@ export function useScreenMirror() {
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
+  const [hasRemoteFrames, setHasRemoteFrames] = useState(false);
+  const [isLowNetwork, setIsLowNetwork] = useState(false);
 
   const platform = useMemo(() => detectPlatform(), []);
-  const isNativeAndroid = useMemo(() => isNativeMobileApp(), []);
+  const isNativeMobile = useMemo(() => isNativeMobileApp(), []);
 
   const captureStatus = useMemo(() => {
     if (typeof window === 'undefined' || typeof navigator === 'undefined') {
       return { supported: false, reason: 'Screen capture is unavailable in this environment.' };
     }
 
-    if (isNativeAndroid) {
+    if (isNativeMobile) {
       return { supported: true, reason: null as string | null };
     }
 
@@ -136,12 +154,14 @@ export function useScreenMirror() {
       reason:
         'This browser does not support screen capture (getDisplayMedia). You can still use this device to receive a mirrored screen.',
     };
-  }, [platform, isNativeAndroid]);
+  }, [platform, isNativeMobile]);
 
   const captureSupported = captureStatus.supported;
 
   const signalingRef = useRef<SignalingClient | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
+  const frameChannelRef = useRef<RTCDataChannel | null>(null);
+  const controlChannelRef = useRef<RTCDataChannel | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const activePeerRef = useRef<ActivePeer | null>(null);
   const sessionStateRef = useRef<MirrorSessionState>('idle');
@@ -149,6 +169,18 @@ export function useScreenMirror() {
   const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
   const searchTimerRef = useRef<number | null>(null);
   const stopNativeCaptureRef = useRef<(() => Promise<void>) | null>(null);
+  const isNativeSessionRef = useRef(false);
+  const statsTimerRef = useRef<number | null>(null);
+  const qualityTierRef = useRef<QualityTier>('high');
+  const healthyStreakRef = useRef(0);
+  const congestedFramesRef = useRef(0);
+  const lastRemotePacketStatRef = useRef<{ lost: number; received: number } | null>(null);
+
+  const remoteCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const localPreviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const decodingRemoteRef = useRef(false);
+  const decodingPreviewRef = useRef(false);
+  const hasRemoteFramesRef = useRef(false);
 
   useEffect(() => {
     deviceNameRef.current = deviceName;
@@ -162,6 +194,62 @@ export function useScreenMirror() {
     activePeerRef.current = activePeer;
   }, [activePeer]);
 
+  const drawFrameOnCanvas = useCallback(
+    async (
+      canvas: HTMLCanvasElement | null,
+      source: Blob | string,
+      lockRef: { current: boolean }
+    ) => {
+      if (!canvas || lockRef.current) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      lockRef.current = true;
+      try {
+        if (source instanceof Blob && typeof createImageBitmap === 'function') {
+          const bitmap = await createImageBitmap(source);
+          if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+            canvas.width = bitmap.width;
+            canvas.height = bitmap.height;
+          }
+          ctx.drawImage(bitmap, 0, 0);
+          bitmap.close();
+        } else {
+          const url = source instanceof Blob ? URL.createObjectURL(source) : source;
+          await new Promise<void>((resolve) => {
+            const img = new Image();
+            img.onload = () => {
+              if (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight) {
+                canvas.width = img.naturalWidth || 540;
+                canvas.height = img.naturalHeight || 960;
+              }
+              ctx.drawImage(img, 0, 0);
+              if (source instanceof Blob) URL.revokeObjectURL(url);
+              resolve();
+            };
+            img.onerror = () => {
+              if (source instanceof Blob) URL.revokeObjectURL(url);
+              resolve();
+            };
+            img.src = url;
+          });
+        }
+      } catch {
+        // ignore transient decode error
+      } finally {
+        lockRef.current = false;
+      }
+    },
+    []
+  );
+
+  const registerRemoteCanvas = useCallback((canvas: HTMLCanvasElement | null) => {
+    remoteCanvasRef.current = canvas;
+  }, []);
+
+  const registerLocalPreviewCanvas = useCallback((canvas: HTMLCanvasElement | null) => {
+    localPreviewCanvasRef.current = canvas;
+  }, []);
+
   const triggerSearchPulse = useCallback(() => {
     setIsSearching(true);
     if (searchTimerRef.current !== null) {
@@ -172,12 +260,195 @@ export function useScreenMirror() {
     }, 1200);
   }, []);
 
+  const sendNetStatusToPeer = useCallback((low: boolean) => {
+    const ch = controlChannelRef.current;
+    if (ch && ch.readyState === 'open') {
+      try {
+        ch.send(JSON.stringify({ type: 'net', low }));
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
+  const applySenderTier = useCallback(
+    async (pc: RTCPeerConnection, tier: QualityTier) => {
+      if (qualityTierRef.current === tier) return;
+      qualityTierRef.current = tier;
+
+      const low = tier === 'low';
+      setIsLowNetwork(low);
+      sendNetStatusToPeer(low);
+
+      if (isNativeSessionRef.current) {
+        await setNativeCaptureQuality(NATIVE_QUALITY_TIERS[tier]);
+        return;
+      }
+
+      const preset = WEB_BITRATE_TIERS[tier];
+      const videoSender = pc
+        .getSenders()
+        .find((s) => s.track && s.track.kind === 'video');
+      if (videoSender) {
+        try {
+          const params = videoSender.getParameters();
+          if (!params.encodings || params.encodings.length === 0) {
+            params.encodings = [{}];
+          }
+          params.encodings[0].maxBitrate = preset.maxBitrate;
+          params.encodings[0].scaleResolutionDownBy = preset.scaleDown;
+          params.degradationPreference = 'balanced';
+          await videoSender.setParameters(params);
+        } catch {
+          // Some browsers restrict runtime parameter updates
+        }
+      }
+    },
+    [sendNetStatusToPeer]
+  );
+
+  const startAdaptiveNetworkMonitor = useCallback(
+    (pc: RTCPeerConnection, role: 'sender' | 'receiver') => {
+      if (statsTimerRef.current !== null) {
+        window.clearInterval(statsTimerRef.current);
+      }
+      qualityTierRef.current = 'high';
+      healthyStreakRef.current = 0;
+      congestedFramesRef.current = 0;
+      lastRemotePacketStatRef.current = null;
+      setIsLowNetwork(false);
+
+      statsTimerRef.current = window.setInterval(async () => {
+        if (pc.connectionState === 'closed' || pc.iceConnectionState === 'closed') return;
+
+        let rttMs = 0;
+        let lossRate = 0;
+        let outBitrate = Infinity;
+
+        try {
+          const stats = await pc.getStats();
+          stats.forEach((report) => {
+            if (report.type === 'candidate-pair' && report.state === 'succeeded') {
+              if (typeof report.currentRoundTripTime === 'number') {
+                rttMs = Math.max(rttMs, report.currentRoundTripTime * 1000);
+              }
+              if (typeof report.availableOutgoingBitrate === 'number') {
+                outBitrate = report.availableOutgoingBitrate;
+              }
+            }
+            if (report.type === 'remote-inbound-rtp' && report.kind === 'video') {
+              if (typeof report.roundTripTime === 'number') {
+                rttMs = Math.max(rttMs, report.roundTripTime * 1000);
+              }
+            }
+            if (report.type === 'inbound-rtp' && report.kind === 'video') {
+              const lost = Number(report.packetsLost || 0);
+              const recv = Number(report.packetsReceived || 0);
+              const prev = lastRemotePacketStatRef.current;
+              if (prev) {
+                const dLost = Math.max(0, lost - prev.lost);
+                const dRecv = Math.max(0, recv - prev.received);
+                const total = dLost + dRecv;
+                if (total > 10) {
+                  lossRate = dLost / total;
+                }
+              }
+              lastRemotePacketStatRef.current = { lost, received: recv };
+            }
+          });
+        } catch {
+          // ignore transient stats error
+        }
+
+        const dcBuffered = frameChannelRef.current?.bufferedAmount ?? 0;
+        const droppedBurst = congestedFramesRef.current;
+        congestedFramesRef.current = 0;
+
+        const isWeak =
+          dcBuffered > 180_000 ||
+          droppedBurst >= 3 ||
+          rttMs > 280 ||
+          lossRate > 0.04 ||
+          outBitrate < 750_000;
+
+        const isModerate =
+          !isWeak &&
+          (dcBuffered > 85_000 ||
+            droppedBurst >= 1 ||
+            rttMs > 180 ||
+            lossRate > 0.015 ||
+            outBitrate < 1_600_000);
+
+        if (role === 'sender') {
+          if (isWeak) {
+            healthyStreakRef.current = 0;
+            await applySenderTier(pc, 'low');
+          } else if (isModerate) {
+            healthyStreakRef.current = 0;
+            if (qualityTierRef.current === 'high') {
+              await applySenderTier(pc, 'medium');
+            }
+          } else {
+            healthyStreakRef.current += 1;
+            if (healthyStreakRef.current >= 3) {
+              healthyStreakRef.current = 0;
+              if (qualityTierRef.current === 'low') {
+                await applySenderTier(pc, 'medium');
+              } else if (qualityTierRef.current === 'medium') {
+                await applySenderTier(pc, 'high');
+              }
+            }
+          }
+        } else {
+          // Receiver side local loss/RTT detection in addition to sender signal
+          if (isWeak) {
+            setIsLowNetwork(true);
+          } else if (!isModerate && rttMs > 0 && rttMs < 180 && lossRate < 0.01) {
+            setIsLowNetwork(false);
+          }
+        }
+      }, 1500);
+    },
+    [applySenderTier]
+  );
+
   const cleanupWebRTC = useCallback(() => {
     pendingIceRef.current = [];
+    isNativeSessionRef.current = false;
+
+    if (statsTimerRef.current !== null) {
+      window.clearInterval(statsTimerRef.current);
+      statsTimerRef.current = null;
+    }
+
+    if (frameChannelRef.current) {
+      frameChannelRef.current.onmessage = null;
+      frameChannelRef.current.onopen = null;
+      frameChannelRef.current.onclose = null;
+      try {
+        frameChannelRef.current.close();
+      } catch {
+        // ignore
+      }
+      frameChannelRef.current = null;
+    }
+
+    if (controlChannelRef.current) {
+      controlChannelRef.current.onmessage = null;
+      controlChannelRef.current.onopen = null;
+      controlChannelRef.current.onclose = null;
+      try {
+        controlChannelRef.current.close();
+      } catch {
+        // ignore
+      }
+      controlChannelRef.current = null;
+    }
 
     if (pcRef.current) {
       pcRef.current.onicecandidate = null;
       pcRef.current.ontrack = null;
+      pcRef.current.ondatachannel = null;
       pcRef.current.oniceconnectionstatechange = null;
       pcRef.current.close();
       pcRef.current = null;
@@ -199,6 +470,9 @@ export function useScreenMirror() {
 
     setLocalStream(null);
     setRemoteStream(null);
+    hasRemoteFramesRef.current = false;
+    setHasRemoteFrames(false);
+    setIsLowNetwork(false);
   }, []);
 
   const resetToIdle = useCallback(
@@ -228,6 +502,21 @@ export function useScreenMirror() {
     resetToIdle();
   }, [resetToIdle]);
 
+  const attachControlChannel = useCallback((channel: RTCDataChannel) => {
+    controlChannelRef.current = channel;
+    channel.onmessage = (evt) => {
+      if (typeof evt.data !== 'string') return;
+      try {
+        const msg = JSON.parse(evt.data) as { type?: string; low?: boolean };
+        if (msg.type === 'net') {
+          setIsLowNetwork(Boolean(msg.low));
+        }
+      } catch {
+        // ignore malformed control message
+      }
+    };
+  }, []);
+
   const createPeerConnection = useCallback(
     (peerId: string) => {
       if (typeof RTCPeerConnection === 'undefined') {
@@ -254,6 +543,26 @@ export function useScreenMirror() {
         } else {
           const fallbackStream = new MediaStream([event.track]);
           setRemoteStream(fallbackStream);
+        }
+      };
+
+      pc.ondatachannel = (event) => {
+        const ch = event.channel;
+        if (ch.label === 'screen-frames') {
+          ch.binaryType = 'arraybuffer';
+          frameChannelRef.current = ch;
+          ch.onmessage = (msgEvt) => {
+            if (msgEvt.data instanceof ArrayBuffer) {
+              if (!hasRemoteFramesRef.current) {
+                hasRemoteFramesRef.current = true;
+                setHasRemoteFrames(true);
+              }
+              const blob = new Blob([msgEvt.data], { type: 'image/jpeg' });
+              void drawFrameOnCanvas(remoteCanvasRef.current, blob, decodingRemoteRef);
+            }
+          };
+        } else if (ch.label === 'control') {
+          attachControlChannel(ch);
         }
       };
 
@@ -290,7 +599,7 @@ export function useScreenMirror() {
 
       return pc;
     },
-    [resetToIdle]
+    [attachControlChannel, drawFrameOnCanvas, resetToIdle]
   );
 
   useEffect(() => {
@@ -342,7 +651,9 @@ export function useScreenMirror() {
       onAccepted: async (payload) => {
         if (!mounted) return;
         const stream = localStreamRef.current;
-        if (!stream) {
+        const nativeMode = isNativeSessionRef.current;
+
+        if (!nativeMode && !stream) {
           activeClient?.stopMirror(payload.peerId);
           resetToIdle('Screen capture stream was lost before connecting.');
           return;
@@ -354,9 +665,24 @@ export function useScreenMirror() {
           setSessionState('sharing');
 
           const pc = createPeerConnection(payload.peerId);
-          stream.getTracks().forEach((track) => {
-            pc.addTrack(track, stream);
-          });
+
+          const ctrlChannel = pc.createDataChannel('control', { ordered: true });
+          attachControlChannel(ctrlChannel);
+
+          if (nativeMode) {
+            const frameChannel = pc.createDataChannel('screen-frames', {
+              ordered: false,
+              maxPacketLifeTime: 250,
+            });
+            frameChannel.binaryType = 'arraybuffer';
+            frameChannelRef.current = frameChannel;
+          } else if (stream) {
+            stream.getTracks().forEach((track) => {
+              pc.addTrack(track, stream);
+            });
+          }
+
+          startAdaptiveNetworkMonitor(pc, 'sender');
 
           const offer = await pc.createOffer();
           await pc.setLocalDescription(offer);
@@ -373,6 +699,8 @@ export function useScreenMirror() {
         if (!mounted) return;
         try {
           const pc = createPeerConnection(payload.fromId);
+          startAdaptiveNetworkMonitor(pc, 'receiver');
+
           await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
 
           while (pendingIceRef.current.length > 0) {
@@ -449,7 +777,15 @@ export function useScreenMirror() {
       activeClient?.disconnect();
       signalingRef.current = null;
     };
-  }, [cleanupWebRTC, createPeerConnection, platform, resetToIdle, triggerSearchPulse]);
+  }, [
+    attachControlChannel,
+    cleanupWebRTC,
+    createPeerConnection,
+    platform,
+    resetToIdle,
+    startAdaptiveNetworkMonitor,
+    triggerSearchPulse,
+  ]);
 
   // Available devices excluding this browser session
   const availableDevices = useMemo(
@@ -495,20 +831,51 @@ export function useScreenMirror() {
       return;
     }
 
-    if (isNativeAndroid) {
+    if (isNativeMobile) {
       try {
-        const { stream, stopNative } = await startNativeAndroidScreenCapture(() => {
-          const peer = activePeerRef.current;
-          if (peer) {
-            signalingRef.current?.stopMirror(peer.id);
+        isNativeSessionRef.current = true;
+        const { stopNative } = await startNativeDirectFrameStream(
+          (jpegBytes, base64) => {
+            const dc = frameChannelRef.current;
+            if (dc && dc.readyState === 'open') {
+              if (dc.bufferedAmount > 220_000) {
+                congestedFramesRef.current += 1;
+              } else {
+                try {
+                  const ab = jpegBytes.buffer.slice(
+                    jpegBytes.byteOffset,
+                    jpegBytes.byteOffset + jpegBytes.byteLength
+                  ) as ArrayBuffer;
+                  dc.send(ab);
+                } catch {
+                  congestedFramesRef.current += 1;
+                }
+              }
+            }
+
+            // Only draw small local preview while app itself is visible in foreground
+            if (
+              document.visibilityState === 'visible' &&
+              localPreviewCanvasRef.current &&
+              sessionStateRef.current === 'sharing'
+            ) {
+              void drawFrameOnCanvas(
+                localPreviewCanvasRef.current,
+                `data:image/jpeg;base64,${base64}`,
+                decodingPreviewRef
+              );
+            }
+          },
+          () => {
+            const peer = activePeerRef.current;
+            if (peer) {
+              signalingRef.current?.stopMirror(peer.id);
+            }
+            resetToIdle('Screen sharing stopped.');
           }
-          resetToIdle('Screen sharing stopped.');
-        });
+        );
 
         stopNativeCaptureRef.current = stopNative;
-        localStreamRef.current = stream;
-        setLocalStream(stream);
-
         setActivePeer({ id: targetDevice.id, name: targetDevice.name });
         setSessionState('waiting');
         signalingRef.current?.sendMirrorRequest(targetDevice.id);
@@ -517,10 +884,10 @@ export function useScreenMirror() {
         const msg = err instanceof Error ? err.message : String(err);
         if (/denied|cancelled/i.test(msg)) {
           setErrorMessage(
-            'Screen capture permission was denied or cancelled. Tap Allow / Start now when Android asks to capture your screen.'
+            'Screen capture permission was denied or cancelled. Tap Allow / Start when prompted to capture your screen.'
           );
         } else {
-          setErrorMessage(msg || 'Unable to start native Android screen capture.');
+          setErrorMessage(msg || 'Unable to start native screen capture.');
         }
       }
       return;
@@ -554,10 +921,15 @@ export function useScreenMirror() {
     try {
       // Must be invoked directly from the user click handler for mobile browser gesture compliance
       const stream = await getDisplayMediaFn({
-        video: true,
+        video: {
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+          frameRate: { ideal: 30 },
+        },
         audio: false,
       });
 
+      isNativeSessionRef.current = false;
       localStreamRef.current = stream;
       setLocalStream(stream);
 
@@ -597,7 +969,8 @@ export function useScreenMirror() {
     availableDevices,
     captureStatus.reason,
     cleanupWebRTC,
-    isNativeAndroid,
+    drawFrameOnCanvas,
+    isNativeMobile,
     resetToIdle,
     selectedDeviceId,
   ]);
@@ -638,6 +1011,10 @@ export function useScreenMirror() {
     setStatusNote,
     localStream,
     remoteStream,
+    hasRemoteFrames,
+    isLowNetwork,
+    registerRemoteCanvas,
+    registerLocalPreviewCanvas,
     refreshDevices,
     updateDeviceName,
     startShareScreen,

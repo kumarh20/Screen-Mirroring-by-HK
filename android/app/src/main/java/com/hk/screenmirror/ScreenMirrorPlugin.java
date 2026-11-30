@@ -86,6 +86,15 @@ public class ScreenMirrorPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void setQuality(PluginCall call) {
+        int maxDim = call.getInt("maxDim", 960);
+        int quality = call.getInt("quality", 76);
+        int intervalMs = call.getInt("intervalMs", 42);
+        ScreenMirrorService.setQuality(maxDim, quality, (long) intervalMs);
+        call.resolve();
+    }
+
+    @PluginMethod
     public void stopCapture(PluginCall call) {
         ScreenMirrorService.setServiceListener(null);
         Intent stopIntent = new Intent(getContext(), ScreenMirrorService.class);

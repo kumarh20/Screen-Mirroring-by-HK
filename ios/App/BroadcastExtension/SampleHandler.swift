@@ -47,7 +47,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         guard sampleBufferType == .video else { return }
 
         let now = CFAbsoluteTimeGetCurrent()
-        if now - lastFrameTime < 0.068 || isSending {
+        if now - lastFrameTime < 0.045 || isSending {
             return
         }
         lastFrameTime = now
@@ -77,7 +77,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 let extent = ciImage.extent
                 guard extent.width > 0 && extent.height > 0 else { return }
 
-                let maxDim: CGFloat = 640
+                let maxDim: CGFloat = 960
                 let largest = max(extent.width, extent.height)
                 let scale = largest > maxDim ? (maxDim / largest) : 1.0
 
@@ -92,13 +92,13 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 var jpegData = self.ciContext.jpegRepresentation(
                     of: ciImage,
                     colorSpace: self.colorSpace,
-                    options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.52]
+                    options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.68]
                 )
 
                 if jpegData == nil {
                     let rect = CGRect(x: 0, y: 0, width: targetW, height: targetH)
                     if let cgImg = self.ciContext.createCGImage(ciImage, from: rect) {
-                        jpegData = UIImage(cgImage: cgImg).jpegData(compressionQuality: 0.52)
+                        jpegData = UIImage(cgImage: cgImg).jpegData(compressionQuality: 0.68)
                     }
                 }
 

@@ -11,6 +11,7 @@ public class ScreenMirrorPlugin: CAPPlugin, CAPBridgedPlugin {
     public let jsName = "ScreenMirror"
     public let pluginMethods: [CAPPluginMethod] = [
         CAPPluginMethod(name: "startCapture", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "setQuality", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "stopCapture", returnType: CAPPluginReturnPromise)
     ]
 
@@ -27,8 +28,14 @@ public class ScreenMirrorPlugin: CAPPlugin, CAPBridgedPlugin {
 
     private var isCapturing = false
     private var isDispatchingFrame = false
-    private var captureWidth = 360
-    private var captureHeight = 640
+    private var captureWidth = 540
+    private var captureHeight = 960
+    private var targetMaxDim = 960
+    private var jpegQuality: CGFloat = 0.72
+    private var minIntervalSec: CFAbsoluteTime = 0.042
+    private var lastDispatchedTime: CFAbsoluteTime = 0
+    private var lastDispatchedBase64: String?
+    private var staticRefreshTimer: DispatchSourceTimer?
 
     private var pendingCall: CAPPluginCall?
     private var pickerOverlay: UIView?
@@ -44,11 +51,18 @@ public class ScreenMirrorPlugin: CAPPlugin, CAPBridgedPlugin {
             let scale = UIScreen.main.scale
             let rawW = max(2, Int(screenBounds.width * scale))
             let rawH = max(2, Int(screenBounds.height * scale))
-            let maxDim = 640
+            let maxDim = 960
             let largest = max(rawW, rawH)
             let ratio = largest > maxDim ? Double(maxDim) / Double(largest) : 1.0
             self.captureWidth = max(2, Int(Double(rawW) * ratio) & ~1)
             self.captureHeight = max(2, Int(Double(rawH) * ratio) & ~1)
+
+            self.serverQueue.async {
+                self.targetMaxDim = 960
+                self.jpegQuality = 0.72
+                self.minIntervalSec = 0.042
+                self.lastDispatchedTime = 0
+            }
 
             self.pendingCall = call
             self.isCapturing = true
@@ -65,6 +79,19 @@ public class ScreenMirrorPlugin: CAPPlugin, CAPBridgedPlugin {
 
             self.showBroadcastPickerOverlay()
         }
+    }
+
+    @objc func setQuality(_ call: CAPPluginCall) {
+        let maxDim = max(360, min(960, call.getInt("maxDim") ?? 960))
+        let qRaw = max(35, min(85, call.getInt("quality") ?? 72))
+        let intervalMs = max(35, min(150, call.getInt("intervalMs") ?? 42))
+
+        serverQueue.async { [weak self] in
+            self?.targetMaxDim = maxDim
+            self?.jpegQuality = CGFloat(qRaw) / 100.0
+            self?.minIntervalSec = Double(intervalMs) / 1000.0
+        }
+        call.resolve()
     }
 
     @objc func stopCapture(_ call: CAPPluginCall) {
@@ -280,15 +307,45 @@ public class ScreenMirrorPlugin: CAPPlugin, CAPBridgedPlugin {
         }
 
         newListener.start(queue: serverQueue)
+        startStaticRefreshTimer()
         return true
     }
 
     private func stopLoopbackServer() {
+        staticRefreshTimer?.cancel()
+        staticRefreshTimer = nil
+        lastDispatchedBase64 = nil
         activeConnection?.cancel()
         activeConnection = nil
         listener?.cancel()
         listener = nil
         rxBuffer.removeAll(keepingCapacity: false)
+    }
+
+    private func startStaticRefreshTimer() {
+        staticRefreshTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: serverQueue)
+        timer.schedule(deadline: .now() + 0.9, repeating: 0.9)
+        timer.setEventHandler { [weak self] in
+            guard let self = self, self.isCapturing, !self.isDispatchingFrame else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            guard let base64 = self.lastDispatchedBase64, now - self.lastDispatchedTime >= 0.9 else {
+                return
+            }
+            self.lastDispatchedTime = now
+            let w = self.captureWidth
+            let h = self.captureHeight
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.isCapturing else { return }
+                self.notifyListeners("screenFrame", data: [
+                    "frame": base64,
+                    "width": w,
+                    "height": h
+                ])
+            }
+        }
+        staticRefreshTimer = timer
+        timer.resume()
     }
 
     private func receiveNextChunk(on conn: NWConnection) {
@@ -335,8 +392,36 @@ public class ScreenMirrorPlugin: CAPPlugin, CAPBridgedPlugin {
                 continue
             }
 
+            let now = CFAbsoluteTimeGetCurrent()
+            if now - lastDispatchedTime < minIntervalSec {
+                continue
+            }
+            lastDispatchedTime = now
             isDispatchingFrame = true
-            let base64 = jpegData.base64EncodedString()
+
+            var outData = jpegData
+            if targetMaxDim < 880, let image = UIImage(data: jpegData) {
+                let largest = max(image.size.width, image.size.height)
+                if largest > CGFloat(targetMaxDim) {
+                    let ratio = CGFloat(targetMaxDim) / largest
+                    let newSize = CGSize(
+                        width: max(2, floor(image.size.width * ratio)),
+                        height: max(2, floor(image.size.height * ratio))
+                    )
+                    let format = UIGraphicsImageRendererFormat.default()
+                    format.scale = 1.0
+                    let renderer = UIGraphicsImageRenderer(size: newSize, format: format)
+                    let scaledImg = renderer.image { _ in
+                        image.draw(in: CGRect(origin: .zero, size: newSize))
+                    }
+                    if let recompressed = scaledImg.jpegData(compressionQuality: jpegQuality) {
+                        outData = recompressed
+                    }
+                }
+            }
+
+            let base64 = outData.base64EncodedString()
+            lastDispatchedBase64 = base64
             let w = captureWidth
             let h = captureHeight
 
