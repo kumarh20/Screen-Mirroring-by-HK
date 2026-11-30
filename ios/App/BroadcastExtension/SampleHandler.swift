@@ -7,13 +7,18 @@ import UIKit
 final class SampleHandler: RPBroadcastSampleHandler {
 
     private let frameQueue = DispatchQueue(label: "com.hk.screenmirror.ext.frames", qos: .userInteractive)
-    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private let ciContext = CIContext(options: [
+        .useSoftwareRenderer: false,
+        .cacheIntermediates: false
+    ])
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
 
     private var connection: NWConnection?
     private var isConnected = false
+    private var isConnecting = false
     private var isSending = false
     private var lastFrameTime: CFAbsoluteTime = 0
+    private var lastConnectAttemptTime: CFAbsoluteTime = 0
     private var stopObserverRegistered = false
 
     private static let startedNotification = "com.hk.screenmirror.broadcast.started" as CFString
@@ -23,7 +28,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         registerStopObserver()
-        openLoopbackConnection()
+        frameQueue.async { [weak self] in
+            self?.openLoopbackConnection(force: true)
+        }
         postDarwinNotification(Self.startedNotification)
     }
 
@@ -32,14 +39,19 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     override func broadcastResumed() {
-        if connection == nil {
-            openLoopbackConnection()
+        frameQueue.async { [weak self] in
+            guard let self = self else { return }
+            if !self.isConnected && !self.isConnecting {
+                self.openLoopbackConnection(force: true)
+            }
         }
     }
 
     override func broadcastFinished() {
         unregisterStopObserver()
-        closeLoopbackConnection()
+        frameQueue.async { [weak self] in
+            self?.closeLoopbackConnection()
+        }
         postDarwinNotification(Self.finishedNotification)
     }
 
@@ -47,7 +59,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         guard sampleBufferType == .video else { return }
 
         let now = CFAbsoluteTimeGetCurrent()
-        if now - lastFrameTime < 0.045 || isSending {
+        if now - lastFrameTime < 0.05 || isSending {
             return
         }
         lastFrameTime = now
@@ -68,6 +80,13 @@ final class SampleHandler: RPBroadcastSampleHandler {
             guard let self = self else { return }
             defer { self.isSending = false }
 
+            if !self.isConnected {
+                if !self.isConnecting || (CFAbsoluteTimeGetCurrent() - self.lastConnectAttemptTime > 1.5) {
+                    self.openLoopbackConnection(force: true)
+                }
+                return
+            }
+
             autoreleasepool {
                 var ciImage = CIImage(cvPixelBuffer: pixelBuffer)
                 if exifOrientation != 1 {
@@ -77,28 +96,36 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 let extent = ciImage.extent
                 guard extent.width > 0 && extent.height > 0 else { return }
 
-                let maxDim: CGFloat = 960
+                // Keep within 760px inside BroadcastExtension's strict 50MB RAM limit
+                let maxDim: CGFloat = 760
                 let largest = max(extent.width, extent.height)
                 let scale = largest > maxDim ? (maxDim / largest) : 1.0
 
                 let targetW = max(2, Int(extent.width * scale) & ~1)
                 let targetH = max(2, Int(extent.height * scale) & ~1)
 
-                let translate = CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y)
+                if extent.origin.x != 0 || extent.origin.y != 0 {
+                    ciImage = ciImage.transformed(
+                        by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y)
+                    )
+                }
+
                 let sx = CGFloat(targetW) / extent.width
                 let sy = CGFloat(targetH) / extent.height
-                ciImage = ciImage.transformed(by: translate.scaledBy(x: sx, y: sy))
+                ciImage = ciImage.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+
+                let outRect = CGRect(x: 0, y: 0, width: targetW, height: targetH)
+                ciImage = ciImage.cropped(to: outRect)
 
                 var jpegData = self.ciContext.jpegRepresentation(
                     of: ciImage,
                     colorSpace: self.colorSpace,
-                    options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.68]
+                    options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.62]
                 )
 
                 if jpegData == nil {
-                    let rect = CGRect(x: 0, y: 0, width: targetW, height: targetH)
-                    if let cgImg = self.ciContext.createCGImage(ciImage, from: rect) {
-                        jpegData = UIImage(cgImage: cgImg).jpegData(compressionQuality: 0.68)
+                    if let cgImg = self.ciContext.createCGImage(ciImage, from: outRect) {
+                        jpegData = UIImage(cgImage: cgImg).jpegData(compressionQuality: 0.62)
                     }
                 }
 
@@ -108,20 +135,34 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
     }
 
-    private func openLoopbackConnection() {
+    private func openLoopbackConnection(force: Bool) {
+        if !force && (isConnected || isConnecting) {
+            return
+        }
+
         closeLoopbackConnection()
 
         guard let port = NWEndpoint.Port(rawValue: Self.loopbackPort) else { return }
-        let conn = NWConnection(host: NWEndpoint.Host("127.0.0.1"), port: port, using: .tcp)
+        isConnecting = true
+        lastConnectAttemptTime = CFAbsoluteTimeGetCurrent()
+
+        let params = NWParameters.tcp
+        if let tcpOptions = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
+            tcpOptions.noDelay = true
+        }
+
+        let conn = NWConnection(host: NWEndpoint.Host("127.0.0.1"), port: port, using: params)
         connection = conn
 
-        conn.stateUpdateHandler = { [weak self] state in
-            guard let self = self else { return }
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            guard let self = self, let conn = conn, self.connection === conn else { return }
             switch state {
             case .ready:
+                self.isConnecting = false
                 self.isConnected = true
                 self.postDarwinNotification(Self.startedNotification)
             case .failed, .cancelled:
+                self.isConnecting = false
                 self.isConnected = false
             default:
                 break
@@ -133,13 +174,13 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     private func closeLoopbackConnection() {
         isConnected = false
+        isConnecting = false
         connection?.cancel()
         connection = nil
     }
 
     private func sendFrame(_ jpegData: Data) {
         guard let conn = connection, isConnected else {
-            openLoopbackConnection()
             return
         }
 
@@ -147,9 +188,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
         var packet = Data(bytes: &len, count: 4)
         packet.append(jpegData)
 
-        conn.send(content: packet, completion: .contentProcessed { [weak self] error in
+        conn.send(content: packet, completion: .contentProcessed { [weak self, weak conn] error in
+            guard let self = self, let conn = conn, self.connection === conn else { return }
             if error != nil {
-                self?.isConnected = false
+                self.isConnected = false
+                self.isConnecting = false
             }
         })
     }

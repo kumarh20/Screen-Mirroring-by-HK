@@ -35,9 +35,9 @@ const ICE_SERVERS: RTCConfiguration = {
 type QualityTier = 'high' | 'medium' | 'low';
 
 const NATIVE_QUALITY_TIERS: Record<QualityTier, CaptureQualityOptions> = {
-  high: { maxDim: 960, quality: 76, intervalMs: 42 },
-  medium: { maxDim: 720, quality: 58, intervalMs: 65 },
-  low: { maxDim: 480, quality: 40, intervalMs: 110 },
+  high: { maxDim: 800, quality: 72, intervalMs: 45 },
+  medium: { maxDim: 600, quality: 55, intervalMs: 70 },
+  low: { maxDim: 420, quality: 38, intervalMs: 110 },
 };
 
 const WEB_BITRATE_TIERS: Record<QualityTier, { maxBitrate: number; scaleDown: number }> = {
@@ -45,6 +45,10 @@ const WEB_BITRATE_TIERS: Record<QualityTier, { maxBitrate: number; scaleDown: nu
   medium: { maxBitrate: 1_400_000, scaleDown: 1.25 },
   low: { maxBitrate: 550_000, scaleDown: 1.75 },
 };
+
+// 16 KB max per RTCDataChannel message ensures universal WebKit <-> Chrome/Firefox SCTP delivery
+const FRAME_CHUNK_SIZE = 16384;
+const FRAME_HEADER_BYTES = 10; // [0..1]=0x48,0x4B ('HK'), [2..5]=frameId (u32), [6..7]=chunkIdx (u16), [8..9]=totalChunks (u16)
 
 function detectPlatform(): DevicePlatform {
   if (typeof navigator === 'undefined') return 'Desktop';
@@ -181,6 +185,15 @@ export function useScreenMirror() {
   const decodingRemoteRef = useRef(false);
   const decodingPreviewRef = useRef(false);
   const hasRemoteFramesRef = useRef(false);
+  const pendingRemoteBlobRef = useRef<Blob | null>(null);
+  const latestNativeBytesRef = useRef<Uint8Array | null>(null);
+  const nextFrameIdRef = useRef(1);
+  const rxAssemblyRef = useRef<{
+    frameId: number;
+    total: number;
+    received: number;
+    chunks: (Uint8Array | null)[];
+  } | null>(null);
 
   useEffect(() => {
     deviceNameRef.current = deviceName;
@@ -242,12 +255,52 @@ export function useScreenMirror() {
     []
   );
 
-  const registerRemoteCanvas = useCallback((canvas: HTMLCanvasElement | null) => {
-    remoteCanvasRef.current = canvas;
-  }, []);
+  const registerRemoteCanvas = useCallback(
+    (canvas: HTMLCanvasElement | null) => {
+      remoteCanvasRef.current = canvas;
+      if (canvas && pendingRemoteBlobRef.current) {
+        const pending = pendingRemoteBlobRef.current;
+        pendingRemoteBlobRef.current = null;
+        void drawFrameOnCanvas(canvas, pending, decodingRemoteRef);
+      }
+    },
+    [drawFrameOnCanvas]
+  );
 
   const registerLocalPreviewCanvas = useCallback((canvas: HTMLCanvasElement | null) => {
     localPreviewCanvasRef.current = canvas;
+  }, []);
+
+  const sendNativeFrameOverChannel = useCallback((jpegBytes: Uint8Array) => {
+    const dc = frameChannelRef.current;
+    if (!dc || dc.readyState !== 'open') return;
+    if (dc.bufferedAmount > 140_000) {
+      congestedFramesRef.current += 1;
+      return;
+    }
+    try {
+      const frameId = nextFrameIdRef.current++;
+      const totalChunks = Math.max(
+        1,
+        Math.ceil(jpegBytes.byteLength / FRAME_CHUNK_SIZE)
+      );
+      for (let idx = 0; idx < totalChunks; idx += 1) {
+        const start = idx * FRAME_CHUNK_SIZE;
+        const end = Math.min(jpegBytes.byteLength, start + FRAME_CHUNK_SIZE);
+        const sliceLen = end - start;
+        const packet = new Uint8Array(FRAME_HEADER_BYTES + sliceLen);
+        packet[0] = 0x48; // 'H'
+        packet[1] = 0x4b; // 'K'
+        const view = new DataView(packet.buffer);
+        view.setUint32(2, frameId, false);
+        view.setUint16(6, idx, false);
+        view.setUint16(8, totalChunks, false);
+        packet.set(jpegBytes.subarray(start, end), FRAME_HEADER_BYTES);
+        dc.send(packet.buffer);
+      }
+    } catch {
+      congestedFramesRef.current += 1;
+    }
   }, []);
 
   const triggerSearchPulse = useCallback(() => {
@@ -471,6 +524,9 @@ export function useScreenMirror() {
     setLocalStream(null);
     setRemoteStream(null);
     hasRemoteFramesRef.current = false;
+    pendingRemoteBlobRef.current = null;
+    latestNativeBytesRef.current = null;
+    rxAssemblyRef.current = null;
     setHasRemoteFrames(false);
     setIsLowNetwork(false);
   }, []);
@@ -551,14 +607,87 @@ export function useScreenMirror() {
         if (ch.label === 'screen-frames') {
           ch.binaryType = 'arraybuffer';
           frameChannelRef.current = ch;
+
+          const deliverCompleteBlob = (blob: Blob) => {
+            if (!hasRemoteFramesRef.current) {
+              hasRemoteFramesRef.current = true;
+              setHasRemoteFrames(true);
+            }
+            if (remoteCanvasRef.current) {
+              void drawFrameOnCanvas(remoteCanvasRef.current, blob, decodingRemoteRef);
+            } else {
+              pendingRemoteBlobRef.current = blob;
+            }
+          };
+
+          const handleIncomingBuffer = (buf: ArrayBuffer) => {
+            const bytes = new Uint8Array(buf);
+            if (bytes.length < 4) return;
+
+            // Backwards-compatible raw JPEG frame check (0xFF 0xD8)
+            if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+              deliverCompleteBlob(new Blob([bytes], { type: 'image/jpeg' }));
+              return;
+            }
+
+            // Chunked frame format: 'HK' magic + frameId(4) + chunkIdx(2) + totalChunks(2) + payload
+            if (bytes.length > FRAME_HEADER_BYTES && bytes[0] === 0x48 && bytes[1] === 0x4b) {
+              const view = new DataView(buf, bytes.byteOffset, FRAME_HEADER_BYTES);
+              const frameId = view.getUint32(2, false);
+              const chunkIdx = view.getUint16(6, false);
+              const totalChunks = view.getUint16(8, false);
+
+              if (totalChunks === 0 || chunkIdx >= totalChunks) return;
+
+              const payload = bytes.subarray(FRAME_HEADER_BYTES);
+              if (totalChunks === 1) {
+                deliverCompleteBlob(
+                  new Blob([payload.slice()], { type: 'image/jpeg' })
+                );
+                return;
+              }
+
+              let asm = rxAssemblyRef.current;
+              if (!asm || asm.frameId !== frameId || asm.total !== totalChunks) {
+                asm = {
+                  frameId,
+                  total: totalChunks,
+                  received: 0,
+                  chunks: new Array<Uint8Array | null>(totalChunks).fill(null),
+                };
+                rxAssemblyRef.current = asm;
+              }
+
+              if (!asm.chunks[chunkIdx]) {
+                asm.chunks[chunkIdx] = payload;
+                asm.received += 1;
+              }
+
+              if (asm.received === asm.total) {
+                rxAssemblyRef.current = null;
+                let totalLen = 0;
+                for (let i = 0; i < asm.chunks.length; i += 1) {
+                  totalLen += asm.chunks[i]?.length ?? 0;
+                }
+                const assembled = new Uint8Array(totalLen);
+                let offset = 0;
+                for (let i = 0; i < asm.chunks.length; i += 1) {
+                  const part = asm.chunks[i];
+                  if (part) {
+                    assembled.set(part, offset);
+                    offset += part.length;
+                  }
+                }
+                deliverCompleteBlob(new Blob([assembled], { type: 'image/jpeg' }));
+              }
+            }
+          };
+
           ch.onmessage = (msgEvt) => {
             if (msgEvt.data instanceof ArrayBuffer) {
-              if (!hasRemoteFramesRef.current) {
-                hasRemoteFramesRef.current = true;
-                setHasRemoteFrames(true);
-              }
-              const blob = new Blob([msgEvt.data], { type: 'image/jpeg' });
-              void drawFrameOnCanvas(remoteCanvasRef.current, blob, decodingRemoteRef);
+              handleIncomingBuffer(msgEvt.data);
+            } else if (msgEvt.data instanceof Blob) {
+              void msgEvt.data.arrayBuffer().then(handleIncomingBuffer).catch(() => {});
             }
           };
         } else if (ch.label === 'control') {
@@ -671,10 +800,14 @@ export function useScreenMirror() {
 
           if (nativeMode) {
             const frameChannel = pc.createDataChannel('screen-frames', {
-              ordered: false,
-              maxPacketLifeTime: 250,
+              ordered: true,
             });
             frameChannel.binaryType = 'arraybuffer';
+            frameChannel.onopen = () => {
+              if (latestNativeBytesRef.current) {
+                sendNativeFrameOverChannel(latestNativeBytesRef.current);
+              }
+            };
             frameChannelRef.current = frameChannel;
           } else if (stream) {
             stream.getTracks().forEach((track) => {
@@ -783,6 +916,7 @@ export function useScreenMirror() {
     createPeerConnection,
     platform,
     resetToIdle,
+    sendNativeFrameOverChannel,
     startAdaptiveNetworkMonitor,
     triggerSearchPulse,
   ]);
@@ -836,22 +970,8 @@ export function useScreenMirror() {
         isNativeSessionRef.current = true;
         const { stopNative } = await startNativeDirectFrameStream(
           (jpegBytes, base64) => {
-            const dc = frameChannelRef.current;
-            if (dc && dc.readyState === 'open') {
-              if (dc.bufferedAmount > 220_000) {
-                congestedFramesRef.current += 1;
-              } else {
-                try {
-                  const ab = jpegBytes.buffer.slice(
-                    jpegBytes.byteOffset,
-                    jpegBytes.byteOffset + jpegBytes.byteLength
-                  ) as ArrayBuffer;
-                  dc.send(ab);
-                } catch {
-                  congestedFramesRef.current += 1;
-                }
-              }
-            }
+            latestNativeBytesRef.current = jpegBytes;
+            sendNativeFrameOverChannel(jpegBytes);
 
             // Only draw small local preview while app itself is visible in foreground
             if (
@@ -920,14 +1040,18 @@ export function useScreenMirror() {
 
     try {
       // Must be invoked directly from the user click handler for mobile browser gesture compliance
-      const stream = await getDisplayMediaFn({
-        video: {
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
-          frameRate: { ideal: 30 },
-        },
-        audio: false,
-      });
+      const stream = await getDisplayMediaFn(
+        platform === 'iOS'
+          ? { video: true, audio: false }
+          : {
+              video: {
+                width: { ideal: 1920 },
+                height: { ideal: 1080 },
+                frameRate: { ideal: 30 },
+              },
+              audio: false,
+            }
+      );
 
       isNativeSessionRef.current = false;
       localStreamRef.current = stream;
@@ -971,8 +1095,10 @@ export function useScreenMirror() {
     cleanupWebRTC,
     drawFrameOnCanvas,
     isNativeMobile,
+    platform,
     resetToIdle,
     selectedDeviceId,
+    sendNativeFrameOverChannel,
   ]);
 
   const acceptIncoming = useCallback(() => {

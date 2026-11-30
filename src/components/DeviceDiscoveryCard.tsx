@@ -52,10 +52,10 @@ export function DeviceDiscoveryCard({
   return (
     <section
       aria-label="Available devices"
-      className="rounded-[26px] bg-[#EFE4FF] p-3.5 shadow-[0_14px_34px_rgba(124,83,244,0.12)] flex flex-col gap-3"
+      className="flex-1 min-h-0 rounded-[26px] bg-[#EFE4FF] p-3 shadow-[0_14px_34px_rgba(124,83,244,0.12)] flex flex-col gap-2.5"
     >
       {/* Lavender gradient identity header */}
-      <div className="rounded-[20px] bg-gradient-to-br from-[#A684FC] via-[#8E65F7] to-[#7448F2] p-4 text-white flex items-center justify-between gap-3 shadow-[0_8px_20px_rgba(116,72,242,0.25)]">
+      <div className="shrink-0 rounded-[20px] bg-gradient-to-br from-[#A684FC] via-[#8E65F7] to-[#7448F2] p-3.5 sm:p-4 text-white flex items-center justify-between gap-3 shadow-[0_8px_20px_rgba(116,72,242,0.25)]">
         <div className="min-w-0 flex-1">
           <p className="text-[12px] font-medium text-white/80">This Device</p>
           {editing ? (
@@ -109,8 +109,8 @@ export function DeviceDiscoveryCard({
       </div>
 
       {/* Crisp white inner list surface */}
-      <div className="rounded-[20px] bg-white/95 p-4 sm:p-5">
-        <div className="flex items-center justify-between gap-2 mb-3">
+      <div className="flex-1 min-h-0 rounded-[20px] bg-white/95 p-3.5 sm:p-4 flex flex-col">
+        <div className="shrink-0 flex items-center justify-between gap-2 mb-2.5">
           <div>
             <h3 className="text-[15px] font-bold text-[#181D38]">
               Available Device (<span className="font-mono-tabular">{devices.length}</span>)
@@ -128,7 +128,7 @@ export function DeviceDiscoveryCard({
             type="button"
             onClick={onRefreshDevices}
             aria-label="Search again for nearby devices"
-            className="min-h-[44px] px-3.5 rounded-xl bg-[#F4EDFF] hover:bg-[#EAE0FF] text-[#7448F2] text-[13px] font-semibold flex items-center gap-1.5 active:scale-[0.98] transition-all whitespace-nowrap shrink-0"
+            className="min-h-[40px] px-3 rounded-xl bg-[#F4EDFF] hover:bg-[#EAE0FF] text-[#7448F2] text-[13px] font-semibold flex items-center gap-1.5 active:scale-[0.98] transition-all whitespace-nowrap shrink-0"
           >
             <RefreshCw className={`w-4 h-4 ${isSearching ? 'animate-spin' : ''}`} />
             <span>Search Again</span>
@@ -136,8 +136,8 @@ export function DeviceDiscoveryCard({
         </div>
 
         {devices.length === 0 ? (
-          <div className="py-7 px-3 text-center">
-            <div className="mx-auto w-11 h-11 rounded-2xl bg-[#F4EDFF] flex items-center justify-center text-[#7448F2] mb-3">
+          <div className="flex-1 min-h-0 py-4 px-3 flex flex-col items-center justify-center text-center">
+            <div className="mx-auto w-11 h-11 rounded-2xl bg-[#F4EDFF] flex items-center justify-center text-[#7448F2] mb-2.5">
               <Smartphone className="w-5 h-5" />
             </div>
             <p className="text-[14px] font-semibold text-[#181D38]">
@@ -148,7 +148,7 @@ export function DeviceDiscoveryCard({
             </p>
           </div>
         ) : (
-          <ul className="divide-y divide-slate-100" role="listbox" aria-label="Available devices">
+          <ul className="flex-1 min-h-0 overflow-y-auto divide-y divide-slate-100 pr-0.5" role="listbox" aria-label="Available devices">
             {devices.map((device) => {
               const isSelected = selectedDeviceId === device.id;
               return (

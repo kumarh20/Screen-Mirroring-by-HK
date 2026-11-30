@@ -30,9 +30,9 @@ public class ScreenMirrorPlugin: CAPPlugin, CAPBridgedPlugin {
     private var isDispatchingFrame = false
     private var captureWidth = 540
     private var captureHeight = 960
-    private var targetMaxDim = 960
-    private var jpegQuality: CGFloat = 0.72
-    private var minIntervalSec: CFAbsoluteTime = 0.042
+    private var targetMaxDim = 760
+    private var jpegQuality: CGFloat = 0.68
+    private var minIntervalSec: CFAbsoluteTime = 0.045
     private var lastDispatchedTime: CFAbsoluteTime = 0
     private var lastDispatchedBase64: String?
     private var staticRefreshTimer: DispatchSourceTimer?
@@ -51,16 +51,16 @@ public class ScreenMirrorPlugin: CAPPlugin, CAPBridgedPlugin {
             let scale = UIScreen.main.scale
             let rawW = max(2, Int(screenBounds.width * scale))
             let rawH = max(2, Int(screenBounds.height * scale))
-            let maxDim = 960
+            let maxDim = 760
             let largest = max(rawW, rawH)
             let ratio = largest > maxDim ? Double(maxDim) / Double(largest) : 1.0
             self.captureWidth = max(2, Int(Double(rawW) * ratio) & ~1)
             self.captureHeight = max(2, Int(Double(rawH) * ratio) & ~1)
 
             self.serverQueue.async {
-                self.targetMaxDim = 960
-                self.jpegQuality = 0.72
-                self.minIntervalSec = 0.042
+                self.targetMaxDim = 760
+                self.jpegQuality = 0.68
+                self.minIntervalSec = 0.045
                 self.lastDispatchedTime = 0
             }
 
@@ -82,9 +82,9 @@ public class ScreenMirrorPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func setQuality(_ call: CAPPluginCall) {
-        let maxDim = max(360, min(960, call.getInt("maxDim") ?? 960))
-        let qRaw = max(35, min(85, call.getInt("quality") ?? 72))
-        let intervalMs = max(35, min(150, call.getInt("intervalMs") ?? 42))
+        let maxDim = max(360, min(760, call.getInt("maxDim") ?? 760))
+        let qRaw = max(35, min(85, call.getInt("quality") ?? 68))
+        let intervalMs = max(40, min(150, call.getInt("intervalMs") ?? 45))
 
         serverQueue.async { [weak self] in
             self?.targetMaxDim = maxDim
@@ -280,6 +280,9 @@ public class ScreenMirrorPlugin: CAPPlugin, CAPBridgedPlugin {
         guard let port = NWEndpoint.Port(rawValue: Self.loopbackPort) else { return false }
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
+        if let tcpOptions = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
+            tcpOptions.noDelay = true
+        }
 
         guard let newListener = try? NWListener(using: params, on: port) else {
             return false
@@ -400,7 +403,7 @@ public class ScreenMirrorPlugin: CAPPlugin, CAPBridgedPlugin {
             isDispatchingFrame = true
 
             var outData = jpegData
-            if targetMaxDim < 880, let image = UIImage(data: jpegData) {
+            if targetMaxDim < 740, let image = UIImage(data: jpegData) {
                 let largest = max(image.size.width, image.size.height)
                 if largest > CGFloat(targetMaxDim) {
                     let ratio = CGFloat(targetMaxDim) / largest
