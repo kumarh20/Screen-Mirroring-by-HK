@@ -112,6 +112,7 @@ export class BrowserMqttClient {
 
   public connected = false;
   private closedByUser = false;
+  private awaitingPingResp = false;
 
   constructor(
     private readonly url: string,
@@ -280,9 +281,16 @@ export class BrowserMqttClient {
       const returnCode = body.length >= 2 ? body[1] : 255;
       if (returnCode === 0) {
         this.connected = true;
+        this.awaitingPingResp = false;
         const keepalive = this.options.keepalive ?? 25;
         const intervalMs = Math.max(5000, Math.floor(keepalive * 700));
         this.pingTimer = window.setInterval(() => {
+          if (this.awaitingPingResp) {
+            this.emit('error', new Error('MQTT ping timeout'));
+            this.end(true);
+            return;
+          }
+          this.awaitingPingResp = true;
           this.sendRaw(new Uint8Array([0xc0, 0x00]));
         }, intervalMs);
         this.emit('connect');
@@ -313,6 +321,12 @@ export class BrowserMqttClient {
 
       const payload = textDecoder.decode(body.subarray(pos));
       this.emit('message', topic, payload);
+      return;
+    }
+
+    if (packetType === 13) {
+      // PINGRESP
+      this.awaitingPingResp = false;
       return;
     }
 

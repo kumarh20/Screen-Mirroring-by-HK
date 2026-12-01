@@ -17,6 +17,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var isConnected = false
     private var isConnecting = false
     private var isSending = false
+    private var pendingSendCount = 0
     private var lastFrameTime: CFAbsoluteTime = 0
     private var lastConnectAttemptTime: CFAbsoluteTime = 0
     private var stopObserverRegistered = false
@@ -59,7 +60,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         guard sampleBufferType == .video else { return }
 
         let now = CFAbsoluteTimeGetCurrent()
-        if now - lastFrameTime < 0.042 || isSending {
+        if now - lastFrameTime < 0.044 || isSending || pendingSendCount >= 2 {
             return
         }
         lastFrameTime = now
@@ -175,12 +176,13 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private func closeLoopbackConnection() {
         isConnected = false
         isConnecting = false
+        pendingSendCount = 0
         connection?.cancel()
         connection = nil
     }
 
     private func sendFrame(_ jpegData: Data) {
-        guard let conn = connection, isConnected else {
+        guard let conn = connection, isConnected, pendingSendCount < 2 else {
             return
         }
 
@@ -188,8 +190,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
         var packet = Data(bytes: &len, count: 4)
         packet.append(jpegData)
 
+        pendingSendCount += 1
         conn.send(content: packet, completion: .contentProcessed { [weak self, weak conn] error in
-            guard let self = self, let conn = conn, self.connection === conn else { return }
+            guard let self = self else { return }
+            self.pendingSendCount = max(0, self.pendingSendCount - 1)
+            guard let conn = conn, self.connection === conn else { return }
             if error != nil {
                 self.isConnected = false
                 self.isConnecting = false

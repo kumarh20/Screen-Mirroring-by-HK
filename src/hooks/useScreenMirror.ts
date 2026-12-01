@@ -35,22 +35,22 @@ const ICE_SERVERS: RTCConfiguration = {
 
 type QualityTier = 'high' | 'medium' | 'low' | 'saver';
 
-// Prioritize resolution & crisp text over raw FPS when bandwidth drops
+// Prioritize sharp readable text within real-world Wi-Fi / 4G / 5G speeds
 const NATIVE_QUALITY_TIERS: Record<QualityTier, CaptureQualityOptions> = {
-  high: { maxDim: 1920, quality: 88, intervalMs: 34 },
-  medium: { maxDim: 1440, quality: 78, intervalMs: 65 },
-  low: { maxDim: 1080, quality: 68, intervalMs: 140 },
-  saver: { maxDim: 900, quality: 62, intervalMs: 220 },
+  high: { maxDim: 1600, quality: 82, intervalMs: 45 },
+  medium: { maxDim: 1280, quality: 74, intervalMs: 66 },
+  low: { maxDim: 1080, quality: 68, intervalMs: 110 },
+  saver: { maxDim: 854, quality: 60, intervalMs: 180 },
 };
 
 const WEB_BITRATE_TIERS: Record<
   QualityTier,
   { maxBitrate: number; scaleDown: number; maxFramerate: number }
 > = {
-  high: { maxBitrate: 5_000_000, scaleDown: 1, maxFramerate: 30 },
-  medium: { maxBitrate: 1_800_000, scaleDown: 1, maxFramerate: 18 },
-  low: { maxBitrate: 750_000, scaleDown: 1.25, maxFramerate: 10 },
-  saver: { maxBitrate: 380_000, scaleDown: 1.5, maxFramerate: 6 },
+  high: { maxBitrate: 3_500_000, scaleDown: 1, maxFramerate: 30 },
+  medium: { maxBitrate: 1_500_000, scaleDown: 1, maxFramerate: 18 },
+  low: { maxBitrate: 700_000, scaleDown: 1.25, maxFramerate: 10 },
+  saver: { maxBitrate: 350_000, scaleDown: 1.5, maxFramerate: 6 },
 };
 
 // 16 KB max per RTCDataChannel message ensures universal WebKit <-> Chrome/Firefox SCTP delivery
@@ -192,6 +192,7 @@ export function useScreenMirror() {
   const lastIceRestartAtRef = useRef(0);
   const qualityTierRef = useRef<QualityTier>('high');
   const healthyStreakRef = useRef(0);
+  const weakStreakRef = useRef(0);
   const congestedFramesRef = useRef(0);
   const lastRemotePacketStatRef = useRef<{ lost: number; received: number } | null>(null);
 
@@ -199,6 +200,8 @@ export function useScreenMirror() {
   const localPreviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const decodingRemoteRef = useRef(false);
   const decodingPreviewRef = useRef(false);
+  const queuedRemoteSourceRef = useRef<Blob | string | null>(null);
+  const queuedPreviewSourceRef = useRef<Blob | string | null>(null);
   const hasRemoteFramesRef = useRef(false);
   const pendingRemoteBlobRef = useRef<Blob | null>(null);
   const latestNativeBytesRef = useRef<Uint8Array | null>(null);
@@ -229,9 +232,16 @@ export function useScreenMirror() {
     async (
       canvas: HTMLCanvasElement | null,
       source: Blob | string,
-      lockRef: { current: boolean }
+      lockRef: { current: boolean },
+      queueRef?: { current: Blob | string | null }
     ) => {
-      if (!canvas || lockRef.current) return;
+      if (!canvas) return;
+      if (lockRef.current) {
+        if (queueRef) {
+          queueRef.current = source;
+        }
+        return;
+      }
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
       lockRef.current = true;
@@ -284,6 +294,11 @@ export function useScreenMirror() {
         // ignore transient decode error
       } finally {
         lockRef.current = false;
+        if (queueRef && queueRef.current) {
+          const nextSource = queueRef.current;
+          queueRef.current = null;
+          void drawFrameOnCanvas(canvas, nextSource, lockRef, queueRef);
+        }
       }
     },
     []
@@ -295,7 +310,7 @@ export function useScreenMirror() {
       if (canvas && pendingRemoteBlobRef.current) {
         const pending = pendingRemoteBlobRef.current;
         pendingRemoteBlobRef.current = null;
-        void drawFrameOnCanvas(canvas, pending, decodingRemoteRef);
+        void drawFrameOnCanvas(canvas, pending, decodingRemoteRef, queuedRemoteSourceRef);
       }
     },
     [drawFrameOnCanvas]
@@ -440,9 +455,11 @@ export function useScreenMirror() {
       }
       qualityTierRef.current = 'high';
       healthyStreakRef.current = 0;
+      weakStreakRef.current = 0;
       congestedFramesRef.current = 0;
       lastRemotePacketStatRef.current = null;
       setIsLowNetwork(false);
+      const monitorStartedAt = Date.now();
 
       statsTimerRef.current = window.setInterval(async () => {
         if (pc.connectionState === 'closed' || pc.iceConnectionState === 'closed') return;
@@ -450,15 +467,28 @@ export function useScreenMirror() {
         let rttMs = 0;
         let lossRate = 0;
         let outBitrate = Infinity;
+        const pastGracePeriod = Date.now() - monitorStartedAt > 6000;
 
         try {
           const stats = await pc.getStats();
+          let selectedPairId: string | null = null;
           stats.forEach((report) => {
-            if (report.type === 'candidate-pair' && report.state === 'succeeded') {
+            if (report.type === 'transport' && report.selectedCandidatePairId) {
+              selectedPairId = report.selectedCandidatePairId;
+            }
+          });
+
+          stats.forEach((report) => {
+            if (
+              report.type === 'candidate-pair' &&
+              report.state === 'succeeded' &&
+              (selectedPairId ? report.id === selectedPairId : Boolean(report.nominated))
+            ) {
               if (typeof report.currentRoundTripTime === 'number') {
                 rttMs = Math.max(rttMs, report.currentRoundTripTime * 1000);
               }
               if (
+                pastGracePeriod &&
                 role === 'sender' &&
                 !isNativeSessionRef.current &&
                 typeof report.availableOutgoingBitrate === 'number' &&
@@ -480,7 +510,7 @@ export function useScreenMirror() {
                 const dLost = Math.max(0, lost - prev.lost);
                 const dRecv = Math.max(0, recv - prev.received);
                 const total = dLost + dRecv;
-                if (total > 10) {
+                if (total > 15) {
                   lossRate = dLost / total;
                 }
               }
@@ -496,50 +526,57 @@ export function useScreenMirror() {
         congestedFramesRef.current = 0;
 
         const isSevere =
-          dcBuffered > 1_200_000 ||
-          droppedBurst >= 6 ||
-          rttMs > 450 ||
-          lossRate > 0.08 ||
-          outBitrate < 420_000;
+          dcBuffered > 1_450_000 ||
+          droppedBurst >= 7 ||
+          rttMs > 900 ||
+          lossRate > 0.1 ||
+          outBitrate < 360_000;
 
         const isWeak =
           !isSevere &&
-          (dcBuffered > 850_000 ||
-            droppedBurst >= 4 ||
-            rttMs > 280 ||
-            lossRate > 0.04 ||
-            outBitrate < 780_000);
+          (dcBuffered > 1_050_000 ||
+            droppedBurst >= 5 ||
+            rttMs > 650 ||
+            lossRate > 0.06 ||
+            outBitrate < 650_000);
 
         const isModerate =
           !isSevere &&
           !isWeak &&
-          (dcBuffered > 500_000 ||
+          (dcBuffered > 600_000 ||
             droppedBurst >= 2 ||
-            rttMs > 180 ||
-            lossRate > 0.015 ||
-            outBitrate < 1_600_000);
+            rttMs > 420 ||
+            lossRate > 0.025 ||
+            outBitrate < 1_300_000);
 
         if (role === 'sender') {
-          if (isSevere) {
+          if (isSevere || isWeak) {
             healthyStreakRef.current = 0;
-            const nextDown: QualityTier =
-              qualityTierRef.current === 'high'
-                ? 'medium'
-                : qualityTierRef.current === 'medium'
-                ? 'low'
-                : 'saver';
-            await applySenderTier(pc, nextDown);
-          } else if (isWeak) {
-            healthyStreakRef.current = 0;
-            if (qualityTierRef.current === 'high' || qualityTierRef.current === 'medium') {
-              await applySenderTier(pc, 'low');
+            weakStreakRef.current += 1;
+            // Require 2 consecutive weak readings (3s) so scroll bursts never trigger false Low network
+            if (weakStreakRef.current >= 2) {
+              if (isSevere) {
+                const nextDown: QualityTier =
+                  qualityTierRef.current === 'high'
+                    ? 'medium'
+                    : qualityTierRef.current === 'medium'
+                    ? 'low'
+                    : 'saver';
+                await applySenderTier(pc, nextDown);
+              } else if (qualityTierRef.current === 'high' || qualityTierRef.current === 'medium') {
+                await applySenderTier(pc, 'low');
+              }
+            } else if (qualityTierRef.current === 'high') {
+              await applySenderTier(pc, 'medium');
             }
           } else if (isModerate) {
             healthyStreakRef.current = 0;
+            weakStreakRef.current = 0;
             if (qualityTierRef.current === 'high') {
               await applySenderTier(pc, 'medium');
             }
           } else {
+            weakStreakRef.current = 0;
             healthyStreakRef.current += 1;
             if (healthyStreakRef.current >= 3) {
               healthyStreakRef.current = 0;
@@ -553,11 +590,14 @@ export function useScreenMirror() {
             }
           }
         } else {
-          // Receiver side local loss/RTT detection in addition to sender signal
-          if (isSevere || isWeak) {
-            setIsLowNetwork(true);
-          } else if (!isModerate && rttMs > 0 && rttMs < 180 && lossRate < 0.01) {
-            setIsLowNetwork(false);
+          // Receiver relies primarily on sender's net signal; only raise locally on sustained high loss/RTT
+          if (isSevere || (lossRate > 0.06 || rttMs > 700)) {
+            weakStreakRef.current += 1;
+            if (weakStreakRef.current >= 2) {
+              setIsLowNetwork(true);
+            }
+          } else {
+            weakStreakRef.current = 0;
           }
         }
       }, 1500);
@@ -650,6 +690,8 @@ export function useScreenMirror() {
     setRemoteStream(null);
     hasRemoteFramesRef.current = false;
     pendingRemoteBlobRef.current = null;
+    queuedRemoteSourceRef.current = null;
+    queuedPreviewSourceRef.current = null;
     latestNativeBytesRef.current = null;
     rxAssemblyRef.current = null;
     setHasRemoteFrames(false);
@@ -889,7 +931,12 @@ export function useScreenMirror() {
               setHasRemoteFrames(true);
             }
             if (remoteCanvasRef.current) {
-              void drawFrameOnCanvas(remoteCanvasRef.current, blob, decodingRemoteRef);
+              void drawFrameOnCanvas(
+                remoteCanvasRef.current,
+                blob,
+                decodingRemoteRef,
+                queuedRemoteSourceRef
+              );
             } else {
               pendingRemoteBlobRef.current = blob;
             }
@@ -1313,7 +1360,8 @@ export function useScreenMirror() {
               void drawFrameOnCanvas(
                 localPreviewCanvasRef.current,
                 `data:image/jpeg;base64,${base64}`,
-                decodingPreviewRef
+                decodingPreviewRef,
+                queuedPreviewSourceRef
               );
             }
           },

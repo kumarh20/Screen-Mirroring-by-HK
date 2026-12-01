@@ -296,8 +296,8 @@ function createMqttSignaling(
         try {
           const parsed = JSON.parse(raw) as PresencePayload;
           if (!parsed?.id) return;
-          // Prune truly ancient orphaned retained presence (> 10 min)
-          if (typeof parsed.ts === 'number' && Math.abs(Date.now() - parsed.ts) > 600000) {
+          // Prune truly ancient orphaned retained presence (> 24 hours) without rejecting normal clock skew
+          if (typeof parsed.ts === 'number' && Math.abs(Date.now() - parsed.ts) > 86_400_000) {
             peers.delete(peerId);
             c.publish(topic, '', { qos: 0, retain: true });
           } else {

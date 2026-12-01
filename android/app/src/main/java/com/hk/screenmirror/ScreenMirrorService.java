@@ -27,6 +27,7 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.util.Base64;
 import android.util.DisplayMetrics;
+import android.view.Display;
 import android.view.WindowManager;
 import android.view.WindowMetrics;
 
@@ -86,8 +87,11 @@ public class ScreenMirrorService extends Service {
     private Handler captureHandler;
     private MediaProjection mediaProjection;
     private MediaProjection.Callback projectionCallback;
+    private DisplayManager displayManager;
+    private DisplayManager.DisplayListener displayListener;
     private VirtualDisplay virtualDisplay;
     private ImageReader imageReader;
+    private ImageReader.OnImageAvailableListener imageAvailableListener;
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
 
@@ -137,8 +141,8 @@ public class ScreenMirrorService extends Service {
                 return START_NOT_STICKY;
             }
 
-            // Reset quality to max adaptive preset at start
-            setQuality(1920, 88, 34L);
+            // Start at balanced high-clarity preset that fits smoothly within 15-25 Mbps connections
+            setQuality(1600, 82, 45L);
             startForegroundWithNotification();
             acquireLocks();
             startCapturePipeline(resultCode, resultData);
@@ -309,14 +313,7 @@ public class ScreenMirrorService extends Service {
             };
             mediaProjection.registerCallback(projectionCallback, captureHandler);
 
-            imageReader = ImageReader.newInstance(
-                captureWidth,
-                captureHeight,
-                PixelFormat.RGBA_8888,
-                3
-            );
-
-            imageReader.setOnImageAvailableListener(reader -> {
+            imageAvailableListener = reader -> {
                 if (!running.get()) return;
                 Image image = null;
                 try {
@@ -344,7 +341,15 @@ public class ScreenMirrorService extends Service {
                         }
                     }
                 }
-            }, captureHandler);
+            };
+
+            imageReader = ImageReader.newInstance(
+                captureWidth,
+                captureHeight,
+                PixelFormat.RGBA_8888,
+                3
+            );
+            imageReader.setOnImageAvailableListener(imageAvailableListener, captureHandler);
 
             virtualDisplay = mediaProjection.createVirtualDisplay(
                 "ScreenMirrorByHK",
@@ -356,6 +361,54 @@ public class ScreenMirrorService extends Service {
                 null,
                 captureHandler
             );
+
+            displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+            if (displayManager != null) {
+                displayListener = new DisplayManager.DisplayListener() {
+                    @Override
+                    public void onDisplayAdded(int displayId) {
+                    }
+
+                    @Override
+                    public void onDisplayRemoved(int displayId) {
+                    }
+
+                    @Override
+                    public void onDisplayChanged(int displayId) {
+                        if (displayId != Display.DEFAULT_DISPLAY || !running.get()) return;
+                        if (virtualDisplay == null || imageAvailableListener == null || captureHandler == null) return;
+
+                        int prevW = captureWidth;
+                        int prevH = captureHeight;
+                        computeCaptureDimensions();
+                        if (captureWidth == prevW && captureHeight == prevH) return;
+
+                        try {
+                            ImageReader oldReader = imageReader;
+                            ImageReader newReader = ImageReader.newInstance(
+                                captureWidth,
+                                captureHeight,
+                                PixelFormat.RGBA_8888,
+                                3
+                            );
+                            newReader.setOnImageAvailableListener(imageAvailableListener, captureHandler);
+                            virtualDisplay.resize(
+                                captureWidth,
+                                captureHeight,
+                                getResources().getDisplayMetrics().densityDpi
+                            );
+                            virtualDisplay.setSurface(newReader.getSurface());
+                            imageReader = newReader;
+                            if (oldReader != null) {
+                                oldReader.setOnImageAvailableListener(null, null);
+                                oldReader.close();
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                };
+                displayManager.registerDisplayListener(displayListener, captureHandler);
+            }
 
             captureHandler.postDelayed(staticRefreshRunnable, 600L);
 
@@ -440,6 +493,15 @@ public class ScreenMirrorService extends Service {
         if (captureHandler != null) {
             captureHandler.removeCallbacksAndMessages(null);
         }
+        if (displayManager != null && displayListener != null) {
+            try {
+                displayManager.unregisterDisplayListener(displayListener);
+            } catch (Exception ignored) {
+            }
+            displayListener = null;
+            displayManager = null;
+        }
+        imageAvailableListener = null;
         if (virtualDisplay != null) {
             virtualDisplay.release();
             virtualDisplay = null;

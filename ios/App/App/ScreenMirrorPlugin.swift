@@ -62,8 +62,8 @@ public class ScreenMirrorPlugin: CAPPlugin, CAPBridgedPlugin {
 
             self.serverQueue.async {
                 self.targetMaxDim = 1440
-                self.jpegQuality = 0.84
-                self.minIntervalSec = 0.042
+                self.jpegQuality = 0.82
+                self.minIntervalSec = 0.045
                 self.lastDispatchedTime = 0
             }
 
