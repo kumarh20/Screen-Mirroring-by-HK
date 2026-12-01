@@ -186,8 +186,12 @@ export function useScreenMirror() {
   const heartbeatTimerRef = useRef<number | null>(null);
   const watchdogTimerRef = useRef<number | null>(null);
   const disconnectTimerRef = useRef<number | null>(null);
+  const sessionStartedAtRef = useRef<number>(0);
+  const hasIceConnectedOnceRef = useRef(false);
+  const peerSupportsPongRef = useRef(false);
   const lastRxActivityAtRef = useRef<number>(0);
-  const bufferStuckSinceRef = useRef<number | null>(null);
+  const lastInboundActivityStatRef = useRef<{ bytes: number; frames: number } | null>(null);
+  const lastSenderBufferStatRef = useRef<{ amount: number; at: number } | null>(null);
   const iceRetryCountRef = useRef(0);
   const lastIceRestartAtRef = useRef(0);
   const qualityTierRef = useRef<QualityTier>('high');
@@ -505,6 +509,24 @@ export function useScreenMirror() {
             if (report.type === 'inbound-rtp' && report.kind === 'video') {
               const lost = Number(report.packetsLost || 0);
               const recv = Number(report.packetsReceived || 0);
+              const bytes = Number(report.bytesReceived || 0);
+              const frames = Number(report.framesDecoded || 0);
+
+              const prevActivity = lastInboundActivityStatRef.current;
+              if (
+                prevActivity &&
+                (bytes > prevActivity.bytes || frames > prevActivity.frames)
+              ) {
+                lastRxActivityAtRef.current = Date.now();
+                hasIceConnectedOnceRef.current = true;
+                setDiagnosticIssue((prev) =>
+                  prev && /reconnecting|no stream data|stalled|longer/i.test(prev.message)
+                    ? null
+                    : prev
+                );
+              }
+              lastInboundActivityStatRef.current = { bytes, frames };
+
               const prev = lastRemotePacketStatRef.current;
               if (prev) {
                 const dLost = Math.max(0, lost - prev.lost);
@@ -633,8 +655,12 @@ export function useScreenMirror() {
     }
     lastSentSignatureRef.current = null;
     lastSentAtRef.current = 0;
+    sessionStartedAtRef.current = 0;
+    hasIceConnectedOnceRef.current = false;
+    peerSupportsPongRef.current = false;
     lastRxActivityAtRef.current = 0;
-    bufferStuckSinceRef.current = null;
+    lastInboundActivityStatRef.current = null;
+    lastSenderBufferStatRef.current = null;
     iceRetryCountRef.current = 0;
     lastIceRestartAtRef.current = 0;
 
@@ -672,6 +698,7 @@ export function useScreenMirror() {
       pcRef.current.ontrack = null;
       pcRef.current.ondatachannel = null;
       pcRef.current.oniceconnectionstatechange = null;
+      pcRef.current.onconnectionstatechange = null;
       pcRef.current.close();
       pcRef.current = null;
     }
@@ -735,17 +762,22 @@ export function useScreenMirror() {
   const triggerIceRestart = useCallback(
     (peerId: string, reasonMessage: string) => {
       const pc = pcRef.current;
-      if (!pc || pc.signalingState === 'closed') return false;
+      if (!pc || pc.signalingState === 'closed' || pc.connectionState === 'closed') {
+        return false;
+      }
 
       const now = Date.now();
-      if (now - lastIceRestartAtRef.current < 6000) return true;
+      if (now - lastIceRestartAtRef.current < 8000) return true;
       if (iceRetryCountRef.current >= 6) return false;
 
-      lastIceRestartAtRef.current = now;
-      iceRetryCountRef.current += 1;
-      setDiagnosticIssue({ message: reasonMessage, severity: 'warning' });
-
       if (sessionStateRef.current === 'sharing') {
+        // Never interrupt an active offer/answer handshake before it reaches stable state
+        if (pc.signalingState !== 'stable') {
+          return true;
+        }
+        lastIceRestartAtRef.current = now;
+        iceRetryCountRef.current += 1;
+        setDiagnosticIssue({ message: reasonMessage, severity: 'warning' });
         try {
           if (typeof pc.restartIce === 'function') {
             pc.restartIce();
@@ -754,7 +786,7 @@ export function useScreenMirror() {
             .createOffer({ iceRestart: true })
             .then((offer) => pc.setLocalDescription(offer))
             .then(() => {
-              if (pc.localDescription) {
+              if (pc.localDescription && pcRef.current === pc) {
                 signalingRef.current?.sendOffer(peerId, pc.localDescription);
               }
             })
@@ -766,6 +798,9 @@ export function useScreenMirror() {
       }
 
       if (sessionStateRef.current === 'receiving') {
+        lastIceRestartAtRef.current = now;
+        iceRetryCountRef.current += 1;
+        setDiagnosticIssue({ message: reasonMessage, severity: 'warning' });
         signalingRef.current?.requestIceRestart(peerId);
         return true;
       }
@@ -784,8 +819,10 @@ export function useScreenMirror() {
         window.clearInterval(watchdogTimerRef.current);
       }
 
-      lastRxActivityAtRef.current = Date.now();
-      bufferStuckSinceRef.current = null;
+      const startedAt = Date.now();
+      sessionStartedAtRef.current = startedAt;
+      lastRxActivityAtRef.current = startedAt;
+      lastSenderBufferStatRef.current = null;
 
       // 3-second control heartbeat keeps NAT/TURN UDP bindings alive even when screen is static
       heartbeatTimerRef.current = window.setInterval(() => {
@@ -806,39 +843,88 @@ export function useScreenMirror() {
         }
 
         const now = Date.now();
+        const connectedOnce = hasIceConnectedOnceRef.current;
+
         if (role === 'sender') {
+          if (!connectedOnce) {
+            // Give initial ICE / TURN handshake 16s to connect before retrying
+            if (
+              now - sessionStartedAtRef.current > 16000 &&
+              pc.signalingState === 'stable' &&
+              pc.iceConnectionState !== 'connected' &&
+              pc.iceConnectionState !== 'completed'
+            ) {
+              triggerIceRestart(peerId, 'Connection taking longer — retrying...');
+            }
+            return;
+          }
+
           const dc = frameChannelRef.current;
           if (isNativeSessionRef.current && dc) {
             if (dc.readyState === 'closed' || dc.readyState === 'closing') {
               triggerIceRestart(peerId, 'Stream channel closed — reconnecting...');
               return;
             }
-            if (dc.bufferedAmount > 500_000) {
-              if (bufferStuckSinceRef.current === null) {
-                bufferStuckSinceRef.current = now;
-              } else if (now - bufferStuckSinceRef.current > 5500) {
-                bufferStuckSinceRef.current = now;
+            if (dc.readyState === 'open' && dc.bufferedAmount > 950_000) {
+              const prev = lastSenderBufferStatRef.current;
+              if (!prev) {
+                lastSenderBufferStatRef.current = { amount: dc.bufferedAmount, at: now };
+              } else if (dc.bufferedAmount < prev.amount - 50_000) {
+                // Buffer is draining normally; update baseline without restarting
+                lastSenderBufferStatRef.current = { amount: dc.bufferedAmount, at: now };
+              } else if (now - prev.at > 8000) {
+                lastSenderBufferStatRef.current = { amount: dc.bufferedAmount, at: now };
                 triggerIceRestart(peerId, 'Upload stalled — refreshing connection...');
                 return;
               }
             } else {
-              bufferStuckSinceRef.current = null;
+              lastSenderBufferStatRef.current = null;
             }
           }
-        } else {
-          // Receiver stall detection: no frame or heartbeat for > 6s
-          const idleMs = now - lastRxActivityAtRef.current;
-          if (idleMs > 6000) {
-            const ch = controlChannelRef.current;
-            if (ch && ch.readyState === 'open') {
-              try {
-                ch.send(JSON.stringify({ type: 'need-frame' }));
-              } catch {
-                // ignore
-              }
-            }
-            triggerIceRestart(peerId, 'No stream data received — reconnecting...');
+          return;
+        }
+
+        // Receiver watchdog:
+        // 1) Never interrupt initial ICE/TURN/DTLS negotiation in the first 16 seconds
+        if (!connectedOnce) {
+          if (
+            now - sessionStartedAtRef.current > 16000 &&
+            pc.iceConnectionState !== 'connected' &&
+            pc.iceConnectionState !== 'completed'
+          ) {
+            triggerIceRestart(peerId, 'Connection taking longer — retrying...');
           }
+          return;
+        }
+
+        // 2) Once connected, gently nudge sender at 7s idle, and restart only at > 12s genuine stall
+        if (pc.iceConnectionState === 'checking' || pc.iceConnectionState === 'new') {
+          return;
+        }
+
+        const idleMs = now - lastRxActivityAtRef.current;
+        if (idleMs > 7000) {
+          const ch = controlChannelRef.current;
+          if (ch && ch.readyState === 'open') {
+            try {
+              ch.send(JSON.stringify({ type: 'need-frame' }));
+              ch.send(JSON.stringify({ type: 'ping', ts: now }));
+            } catch {
+              // ignore
+            }
+          }
+        }
+
+        const iceHealthy =
+          pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed';
+        const channelClosed = frameChannelRef.current?.readyState === 'closed';
+        const genuineStall =
+          channelClosed ||
+          !iceHealthy ||
+          (peerSupportsPongRef.current && idleMs > 12000);
+
+        if (idleMs > 12000 && genuineStall) {
+          triggerIceRestart(peerId, 'No stream data received — reconnecting...');
         }
       }, 2500);
     },
@@ -848,9 +934,18 @@ export function useScreenMirror() {
   const attachControlChannel = useCallback(
     (channel: RTCDataChannel) => {
       controlChannelRef.current = channel;
+      channel.onopen = () => {
+        lastRxActivityAtRef.current = Date.now();
+        try {
+          channel.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+        } catch {
+          // ignore
+        }
+      };
       channel.onmessage = (evt) => {
         if (typeof evt.data !== 'string') return;
         lastRxActivityAtRef.current = Date.now();
+        peerSupportsPongRef.current = true;
         try {
           const msg = JSON.parse(evt.data) as {
             type?: string;
@@ -871,7 +966,9 @@ export function useScreenMirror() {
             }
           } else if (msg.type === 'pong') {
             setDiagnosticIssue((prev) =>
-              prev && /reconnecting|no stream data|stalled/i.test(prev.message) ? null : prev
+              prev && /reconnecting|no stream data|stalled|longer/i.test(prev.message)
+                ? null
+                : prev
             );
           } else if (msg.type === 'need-frame') {
             if (latestNativeBytesRef.current) {
@@ -912,6 +1009,10 @@ export function useScreenMirror() {
 
       pc.ontrack = (event) => {
         lastRxActivityAtRef.current = Date.now();
+        hasIceConnectedOnceRef.current = true;
+        setDiagnosticIssue((prev) =>
+          prev && /reconnecting|no stream data|stalled|longer/i.test(prev.message) ? null : prev
+        );
         const [stream] = event.streams;
         if (stream) {
           setRemoteStream(stream);
@@ -929,8 +1030,9 @@ export function useScreenMirror() {
 
           const deliverCompleteBlob = (blob: Blob) => {
             lastRxActivityAtRef.current = Date.now();
+            hasIceConnectedOnceRef.current = true;
             setDiagnosticIssue((prev) =>
-              prev && /reconnecting|no stream data|stalled/i.test(prev.message) ? null : prev
+              prev && /reconnecting|no stream data|stalled|longer/i.test(prev.message) ? null : prev
             );
             if (!hasRemoteFramesRef.current) {
               hasRemoteFramesRef.current = true;
@@ -1020,12 +1122,8 @@ export function useScreenMirror() {
             }
           };
           ch.onclose = () => {
-            if (sessionStateRef.current === 'receiving') {
-              setDiagnosticIssue({
-                message: 'Stream channel interrupted — reconnecting...',
-                severity: 'warning',
-              });
-              signalingRef.current?.requestIceRestart(peerId);
+            if (sessionStateRef.current === 'receiving' && hasIceConnectedOnceRef.current) {
+              triggerIceRestart(peerId, 'Stream channel interrupted — reconnecting...');
             }
           };
         } else if (ch.label === 'control') {
@@ -1033,26 +1131,46 @@ export function useScreenMirror() {
         }
       };
 
+      const markPeerConnected = () => {
+        hasIceConnectedOnceRef.current = true;
+        iceRetryCountRef.current = 0;
+        lastRxActivityAtRef.current = Date.now();
+        if (disconnectTimerRef.current !== null) {
+          window.clearTimeout(disconnectTimerRef.current);
+          disconnectTimerRef.current = null;
+        }
+        setDiagnosticIssue((prev) =>
+          prev && /network|reconnecting|stalled|channel|longer|dropped/i.test(prev.message)
+            ? null
+            : prev
+        );
+      };
+
+      pc.onconnectionstatechange = () => {
+        const connState = pc.connectionState;
+        if (connState === 'connected') {
+          markPeerConnected();
+        } else if (connState === 'failed') {
+          if (triggerIceRestart(peerId, 'Connection dropped — reconnecting...')) {
+            return;
+          }
+        }
+      };
+
       pc.oniceconnectionstatechange = () => {
         const state = pc.iceConnectionState;
         if (state === 'connected' || state === 'completed') {
-          iceRetryCountRef.current = 0;
-          lastRxActivityAtRef.current = Date.now();
-          if (disconnectTimerRef.current !== null) {
-            window.clearTimeout(disconnectTimerRef.current);
-            disconnectTimerRef.current = null;
-          }
-          setDiagnosticIssue((prev) =>
-            prev && /network|reconnecting|stalled|channel/i.test(prev.message) ? null : prev
-          );
+          markPeerConnected();
           return;
         }
 
         if (state === 'disconnected') {
-          setDiagnosticIssue({
-            message: 'Network interrupted — reconnecting...',
-            severity: 'warning',
-          });
+          if (hasIceConnectedOnceRef.current) {
+            setDiagnosticIssue({
+              message: 'Network interrupted — reconnecting...',
+              severity: 'warning',
+            });
+          }
           if (disconnectTimerRef.current === null) {
             disconnectTimerRef.current = window.setTimeout(() => {
               disconnectTimerRef.current = null;
@@ -1062,7 +1180,7 @@ export function useScreenMirror() {
               ) {
                 triggerIceRestart(peerId, 'Network interrupted — restarting connection...');
               }
-            }, 2500);
+            }, 3500);
           }
           return;
         }
@@ -1205,6 +1323,9 @@ export function useScreenMirror() {
           if (!canReusePc) {
             startAdaptiveNetworkMonitor(pc, 'receiver');
             startSessionKeepAliveAndWatchdog(payload.fromId, 'receiver');
+          } else {
+            lastRxActivityAtRef.current = Date.now();
+            rxAssemblyRef.current = null;
           }
 
           await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
@@ -1212,7 +1333,11 @@ export function useScreenMirror() {
           while (pendingIceRef.current.length > 0) {
             const queued = pendingIceRef.current.shift();
             if (queued) {
-              await pc.addIceCandidate(new RTCIceCandidate(queued));
+              try {
+                await pc.addIceCandidate(new RTCIceCandidate(queued));
+              } catch {
+                // Ignore stale pre-restart candidate
+              }
             }
           }
 
@@ -1237,7 +1362,11 @@ export function useScreenMirror() {
           while (pendingIceRef.current.length > 0) {
             const queued = pendingIceRef.current.shift();
             if (queued) {
-              await pc.addIceCandidate(new RTCIceCandidate(queued));
+              try {
+                await pc.addIceCandidate(new RTCIceCandidate(queued));
+              } catch {
+                // Ignore stale pre-restart candidate
+              }
             }
           }
         } catch {
@@ -1248,15 +1377,20 @@ export function useScreenMirror() {
       onIceCandidate: async (payload) => {
         if (!mounted) return;
         if (!payload?.candidate?.candidate) return;
-        try {
-          const pc = pcRef.current;
-          if (!pc || !pc.remoteDescription) {
+        const pc = pcRef.current;
+        if (!pc || !pc.remoteDescription) {
+          if (pendingIceRef.current.length < 50) {
             pendingIceRef.current.push(payload.candidate);
-            return;
           }
+          return;
+        }
+        try {
           await pc.addIceCandidate(new RTCIceCandidate(payload.candidate));
         } catch {
-          // Ignore stale ICE candidates during teardown
+          // If candidate arrived slightly ahead of an ICE-restart offer, buffer for the upcoming offer
+          if (pendingIceRef.current.length < 30) {
+            pendingIceRef.current.push(payload.candidate);
+          }
         }
       },
       onIceRestartRequest: (payload) => {
