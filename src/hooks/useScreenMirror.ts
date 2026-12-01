@@ -35,20 +35,20 @@ const ICE_SERVERS: RTCConfiguration = {
 
 type QualityTier = 'high' | 'medium' | 'low' | 'saver';
 
-// Prioritize sharp readable text within real-world Wi-Fi / 4G / 5G speeds
+// Prioritize sharp readable text cleanly inside real-world Wi-Fi / 4G / 5G speeds
 const NATIVE_QUALITY_TIERS: Record<QualityTier, CaptureQualityOptions> = {
-  high: { maxDim: 1600, quality: 82, intervalMs: 45 },
-  medium: { maxDim: 1280, quality: 74, intervalMs: 66 },
-  low: { maxDim: 1080, quality: 68, intervalMs: 110 },
-  saver: { maxDim: 854, quality: 60, intervalMs: 180 },
+  high: { maxDim: 1440, quality: 80, intervalMs: 55 },
+  medium: { maxDim: 1280, quality: 74, intervalMs: 75 },
+  low: { maxDim: 1080, quality: 68, intervalMs: 115 },
+  saver: { maxDim: 854, quality: 60, intervalMs: 185 },
 };
 
 const WEB_BITRATE_TIERS: Record<
   QualityTier,
   { maxBitrate: number; scaleDown: number; maxFramerate: number }
 > = {
-  high: { maxBitrate: 3_500_000, scaleDown: 1, maxFramerate: 30 },
-  medium: { maxBitrate: 1_500_000, scaleDown: 1, maxFramerate: 18 },
+  high: { maxBitrate: 2_800_000, scaleDown: 1, maxFramerate: 30 },
+  medium: { maxBitrate: 1_400_000, scaleDown: 1, maxFramerate: 18 },
   low: { maxBitrate: 700_000, scaleDown: 1.25, maxFramerate: 10 },
   saver: { maxBitrate: 350_000, scaleDown: 1.5, maxFramerate: 6 },
 };
@@ -415,7 +415,7 @@ export function useScreenMirror() {
       if (qualityTierRef.current === tier) return;
       qualityTierRef.current = tier;
 
-      const low = tier === 'low' || tier === 'saver';
+      const low = tier === 'saver';
       setIsLowNetwork(low);
       sendNetStatusToPeer(low);
 
@@ -526,28 +526,28 @@ export function useScreenMirror() {
         congestedFramesRef.current = 0;
 
         const isSevere =
-          dcBuffered > 1_450_000 ||
-          droppedBurst >= 7 ||
-          rttMs > 900 ||
-          lossRate > 0.1 ||
-          outBitrate < 360_000;
+          dcBuffered > 1_650_000 ||
+          droppedBurst >= 8 ||
+          rttMs > 1000 ||
+          lossRate > 0.12 ||
+          outBitrate < 320_000;
 
         const isWeak =
           !isSevere &&
-          (dcBuffered > 1_050_000 ||
-            droppedBurst >= 5 ||
-            rttMs > 650 ||
-            lossRate > 0.06 ||
-            outBitrate < 650_000);
+          (dcBuffered > 1_200_000 ||
+            droppedBurst >= 6 ||
+            rttMs > 750 ||
+            lossRate > 0.08 ||
+            outBitrate < 550_000);
 
         const isModerate =
           !isSevere &&
           !isWeak &&
-          (dcBuffered > 600_000 ||
-            droppedBurst >= 2 ||
-            rttMs > 420 ||
-            lossRate > 0.025 ||
-            outBitrate < 1_300_000);
+          (dcBuffered > 750_000 ||
+            droppedBurst >= 3 ||
+            rttMs > 480 ||
+            lossRate > 0.03 ||
+            outBitrate < 1_100_000);
 
         if (role === 'sender') {
           if (isSevere || isWeak) {
@@ -590,14 +590,20 @@ export function useScreenMirror() {
             }
           }
         } else {
-          // Receiver relies primarily on sender's net signal; only raise locally on sustained high loss/RTT
-          if (isSevere || (lossRate > 0.06 || rttMs > 700)) {
+          // Receiver relies primarily on sender's net signal; only warn locally on sustained heavy loss/RTT and auto-clear on recovery
+          if (isSevere || lossRate > 0.08 || rttMs > 900) {
+            healthyStreakRef.current = 0;
             weakStreakRef.current += 1;
             if (weakStreakRef.current >= 2) {
               setIsLowNetwork(true);
             }
           } else {
             weakStreakRef.current = 0;
+            healthyStreakRef.current += 1;
+            if (healthyStreakRef.current >= 3 && lossRate < 0.02 && rttMs < 500) {
+              healthyStreakRef.current = 0;
+              setIsLowNetwork(false);
+            }
           }
         }
       }, 1500);

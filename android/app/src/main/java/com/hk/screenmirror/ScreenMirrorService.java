@@ -142,7 +142,7 @@ public class ScreenMirrorService extends Service {
             }
 
             // Start at balanced high-clarity preset that fits smoothly within 15-25 Mbps connections
-            setQuality(1600, 82, 45L);
+            setQuality(1440, 80, 55L);
             startForegroundWithNotification();
             acquireLocks();
             startCapturePipeline(resultCode, resultData);
