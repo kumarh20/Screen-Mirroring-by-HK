@@ -30,9 +30,9 @@ public class ScreenMirrorPlugin: CAPPlugin, CAPBridgedPlugin {
     private var isDispatchingFrame = false
     private var captureWidth = 540
     private var captureHeight = 960
-    private var targetMaxDim = 760
-    private var jpegQuality: CGFloat = 0.68
-    private var minIntervalSec: CFAbsoluteTime = 0.045
+    private var targetMaxDim = 1440
+    private var jpegQuality: CGFloat = 0.84
+    private var minIntervalSec: CFAbsoluteTime = 0.042
     private var lastDispatchedTime: CFAbsoluteTime = 0
     private var lastDispatchedBase64: String?
     private var staticRefreshTimer: DispatchSourceTimer?
@@ -40,6 +40,7 @@ public class ScreenMirrorPlugin: CAPPlugin, CAPBridgedPlugin {
     private var pendingCall: CAPPluginCall?
     private var pickerOverlay: UIView?
     private var audioPlayer: AVAudioPlayer?
+    private var audioInterruptionObserver: NSObjectProtocol?
     private var observersRegistered = false
 
     @objc func startCapture(_ call: CAPPluginCall) {
@@ -51,16 +52,16 @@ public class ScreenMirrorPlugin: CAPPlugin, CAPBridgedPlugin {
             let scale = UIScreen.main.scale
             let rawW = max(2, Int(screenBounds.width * scale))
             let rawH = max(2, Int(screenBounds.height * scale))
-            let maxDim = 760
+            let maxDim = 1440
             let largest = max(rawW, rawH)
             let ratio = largest > maxDim ? Double(maxDim) / Double(largest) : 1.0
             self.captureWidth = max(2, Int(Double(rawW) * ratio) & ~1)
             self.captureHeight = max(2, Int(Double(rawH) * ratio) & ~1)
 
             self.serverQueue.async {
-                self.targetMaxDim = 760
-                self.jpegQuality = 0.68
-                self.minIntervalSec = 0.045
+                self.targetMaxDim = 1440
+                self.jpegQuality = 0.84
+                self.minIntervalSec = 0.042
                 self.lastDispatchedTime = 0
             }
 
@@ -82,9 +83,9 @@ public class ScreenMirrorPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func setQuality(_ call: CAPPluginCall) {
-        let maxDim = max(360, min(760, call.getInt("maxDim") ?? 760))
-        let qRaw = max(35, min(85, call.getInt("quality") ?? 68))
-        let intervalMs = max(40, min(150, call.getInt("intervalMs") ?? 45))
+        let maxDim = max(360, min(1440, call.getInt("maxDim") ?? 1440))
+        let qRaw = max(35, min(92, call.getInt("quality") ?? 84))
+        let intervalMs = max(34, min(300, call.getInt("intervalMs") ?? 42))
 
         serverQueue.async { [weak self] in
             self?.targetMaxDim = maxDim
@@ -309,6 +310,16 @@ public class ScreenMirrorPlugin: CAPPlugin, CAPBridgedPlugin {
             conn.start(queue: self.serverQueue)
         }
 
+        newListener.stateUpdateHandler = { [weak self, weak newListener] state in
+            guard let self = self, let newListener = newListener, self.listener === newListener else { return }
+            if case .failed = state, self.isCapturing {
+                self.serverQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    guard let self = self, self.isCapturing else { return }
+                    _ = self.startLoopbackServer()
+                }
+            }
+        }
+
         newListener.start(queue: serverQueue)
         startStaticRefreshTimer()
         return true
@@ -403,7 +414,7 @@ public class ScreenMirrorPlugin: CAPPlugin, CAPBridgedPlugin {
             isDispatchingFrame = true
 
             var outData = jpegData
-            if targetMaxDim < 740, let image = UIImage(data: jpegData) {
+            if targetMaxDim < 1400, let image = UIImage(data: jpegData) {
                 let largest = max(image.size.width, image.size.height)
                 if largest > CGFloat(targetMaxDim) {
                     let ratio = CGFloat(targetMaxDim) / largest
@@ -505,12 +516,33 @@ public class ScreenMirrorPlugin: CAPPlugin, CAPBridgedPlugin {
             player.prepareToPlay()
             player.play()
             audioPlayer = player
+
+            if audioInterruptionObserver == nil {
+                audioInterruptionObserver = NotificationCenter.default.addObserver(
+                    forName: AVAudioSession.interruptionNotification,
+                    object: session,
+                    queue: .main
+                ) { [weak self] notification in
+                    guard let self = self, self.isCapturing else { return }
+                    guard let info = notification.userInfo,
+                          let rawType = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                          let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
+                    if type == .ended {
+                        try? AVAudioSession.sharedInstance().setActive(true)
+                        self.audioPlayer?.play()
+                    }
+                }
+            }
         } catch {
             // Non-fatal: continue even if audio session could not activate
         }
     }
 
     private func stopSilentBackgroundAudio() {
+        if let observer = audioInterruptionObserver {
+            NotificationCenter.default.removeObserver(observer)
+            audioInterruptionObserver = nil
+        }
         audioPlayer?.stop()
         audioPlayer = nil
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)

@@ -1,4 +1,4 @@
-import { Maximize2, Minimize2, Radio, StopCircle, WifiOff, X } from 'lucide-react';
+import { Maximize2, Radio, StopCircle, WifiOff, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { ActivePeer, MirrorSessionState } from '../types';
 
@@ -28,7 +28,10 @@ export function ActiveMirrorView({
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
   const playerContainerRef = useRef<HTMLDivElement | null>(null);
+  const hideFsControlTimerRef = useRef<number | null>(null);
+
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [showFsExitButton, setShowFsExitButton] = useState(false);
   const [needsManualPlay, setNeedsManualPlay] = useState(false);
 
   useEffect(() => {
@@ -50,24 +53,107 @@ export function ActiveMirrorView({
 
   useEffect(() => {
     const onFullscreenChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
+      if (!document.fullscreenElement) {
+        setIsFullscreen(false);
+        setShowFsExitButton(false);
+      } else {
+        setIsFullscreen(true);
+      }
     };
     document.addEventListener('fullscreenchange', onFullscreenChange);
-    return () => document.removeEventListener('fullscreenchange', onFullscreenChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFullscreenChange);
+      if (hideFsControlTimerRef.current !== null) {
+        window.clearTimeout(hideFsControlTimerRef.current);
+      }
+    };
   }, []);
 
-  const toggleFullscreen = async () => {
-    const container = playerContainerRef.current;
-    if (!container) return;
-    try {
-      if (!document.fullscreenElement) {
-        await container.requestFullscreen();
-      } else {
-        await document.exitFullscreen();
+  useEffect(() => {
+    if (sessionState !== 'receiving') return;
+    let wakeLockSentinel: { release: () => Promise<void> } | null = null;
+    let cancelled = false;
+
+    const requestWakeLock = async () => {
+      try {
+        const nav = navigator as Navigator & {
+          wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
+        };
+        if (nav.wakeLock && !cancelled) {
+          wakeLockSentinel = await nav.wakeLock.request('screen');
+        }
+      } catch {
+        // Ignore if unsupported or battery saver denies wake lock
       }
-    } catch {
-      // Fullscreen may not be allowed on some iOS WebKit views
+    };
+
+    void requestWakeLock();
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && !wakeLockSentinel) {
+        void requestWakeLock();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (wakeLockSentinel) {
+        void wakeLockSentinel.release().catch(() => {});
+        wakeLockSentinel = null;
+      }
+    };
+  }, [sessionState]);
+
+  const enterFullscreenMode = async () => {
+    setIsFullscreen(true);
+    setShowFsExitButton(false);
+
+    const container = playerContainerRef.current;
+    if (container && document.fullscreenEnabled && !document.fullscreenElement) {
+      try {
+        await container.requestFullscreen();
+      } catch {
+        // iOS WKWebView / some mobile browsers still use full-viewport cover cleanly
+      }
     }
+  };
+
+  const exitFullscreenMode = async () => {
+    if (hideFsControlTimerRef.current !== null) {
+      window.clearTimeout(hideFsControlTimerRef.current);
+      hideFsControlTimerRef.current = null;
+    }
+    setIsFullscreen(false);
+    setShowFsExitButton(false);
+
+    if (document.fullscreenElement) {
+      try {
+        await document.exitFullscreen();
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const handleFullscreenStageTap = () => {
+    if (!isFullscreen) return;
+    if (hideFsControlTimerRef.current !== null) {
+      window.clearTimeout(hideFsControlTimerRef.current);
+      hideFsControlTimerRef.current = null;
+    }
+
+    setShowFsExitButton((prev) => {
+      const next = !prev;
+      if (next) {
+        hideFsControlTimerRef.current = window.setTimeout(() => {
+          setShowFsExitButton(false);
+          hideFsControlTimerRef.current = null;
+        }, 4000);
+      }
+      return next;
+    });
   };
 
   if (sessionState === 'waiting') {
@@ -153,39 +239,76 @@ export function ActiveMirrorView({
     );
   }
 
-  // Receiver full-screen responsive player
+  // Receiver responsive player
   const showCanvas = hasRemoteFrames && !remoteStream;
 
   return (
     <div
       ref={playerContainerRef}
-      className="fixed inset-0 z-50 bg-slate-950 flex flex-col justify-between"
+      onClick={handleFullscreenStageTap}
+      className={`fixed inset-0 z-50 flex flex-col justify-between ${
+        isFullscreen ? 'bg-black' : 'bg-slate-950'
+      }`}
     >
-      {/* Top info bar + short Low network notifier */}
-      <div className="flex items-center justify-between gap-3 px-4 py-3 bg-gradient-to-b from-black/80 via-black/45 to-transparent">
-        <div className="min-w-0">
-          <p className="text-[12px] text-slate-300">Viewing Screen</p>
-          <p className="text-[15px] font-semibold text-white truncate">
-            {activePeer?.name ?? 'Remote Device'}
-          </p>
-        </div>
-
-        {isLowNetwork && (
-          <div
-            role="status"
-            className="shrink-0 rounded-xl bg-amber-500/90 px-3 py-1.5 flex items-center gap-1.5 text-[12px] font-semibold text-slate-950 shadow-sm"
-          >
-            <WifiOff className="w-3.5 h-3.5 shrink-0" />
-            <span>Low network</span>
+      {/* Top bar (hidden in fullscreen so mirrored screen covers edge-to-edge) */}
+      {!isFullscreen && (
+        <div className="flex items-center justify-between gap-3 px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 bg-gradient-to-b from-black/80 via-black/45 to-transparent">
+          <div className="min-w-0">
+            <p className="text-[12px] text-slate-300">Viewing Screen</p>
+            <p className="text-[15px] font-semibold text-white truncate">
+              {activePeer?.name ?? 'Remote Device'}
+            </p>
           </div>
-        )}
-      </div>
+
+          {isLowNetwork && (
+            <div
+              role="status"
+              className="shrink-0 rounded-xl bg-amber-500/90 px-3 py-1.5 flex items-center gap-1.5 text-[12px] font-semibold text-slate-950 shadow-sm"
+            >
+              <WifiOff className="w-3.5 h-3.5 shrink-0" />
+              <span>Low network</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Short Low network indicator when in fullscreen */}
+      {isFullscreen && isLowNetwork && (
+        <div
+          role="status"
+          className="pointer-events-none absolute top-[max(0.75rem,env(safe-area-inset-top))] left-1/2 -translate-x-1/2 z-20 rounded-xl bg-amber-500/90 px-3 py-1 flex items-center gap-1.5 text-[12px] font-semibold text-slate-950 shadow-md"
+        >
+          <WifiOff className="w-3.5 h-3.5 shrink-0" />
+          <span>Low network</span>
+        </div>
+      )}
+
+      {/* Floating cross button on single tap in fullscreen */}
+      {isFullscreen && showFsExitButton && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            void exitFullscreenMode();
+          }}
+          aria-label="Exit fullscreen"
+          className="absolute top-[max(1rem,env(safe-area-inset-top))] right-4 z-30 w-12 h-12 rounded-full bg-black/70 hover:bg-black/85 active:scale-95 border border-white/25 text-white backdrop-blur-md shadow-xl flex items-center justify-center transition-all"
+        >
+          <X className="w-6 h-6" strokeWidth={2.5} />
+        </button>
+      )}
 
       {/* Main video / frame canvas stage */}
-      <div className="relative flex-1 min-h-0 flex items-center justify-center p-2 sm:p-4">
+      <div
+        className={`relative flex-1 min-h-0 flex items-center justify-center overflow-hidden ${
+          isFullscreen ? 'p-0' : 'p-2 sm:p-4'
+        }`}
+      >
         <canvas
           ref={registerRemoteCanvas}
-          className={`w-full h-full object-contain rounded-lg ${showCanvas ? 'block' : 'hidden'}`}
+          className={`w-full h-full ${
+            isFullscreen ? 'object-cover' : 'object-contain rounded-lg'
+          } ${showCanvas ? 'block' : 'hidden'}`}
         />
 
         {remoteStream && (
@@ -201,12 +324,15 @@ export function ActiveMirrorView({
                   .then(() => setNeedsManualPlay(false))
                   .catch(() => setNeedsManualPlay(true));
               }}
-              className="w-full h-full object-contain rounded-lg"
+              className={`w-full h-full ${
+                isFullscreen ? 'object-cover' : 'object-contain rounded-lg'
+              }`}
             />
             {needsManualPlay && (
               <button
                 type="button"
-                onClick={() => {
+                onClick={(e) => {
+                  e.stopPropagation();
                   remoteVideoRef.current
                     ?.play()
                     .then(() => setNeedsManualPlay(false))
@@ -232,28 +358,34 @@ export function ActiveMirrorView({
         )}
       </div>
 
-      {/* Bottom control bar: Fullscreen & Exit shifted to bottom */}
-      <div className="flex items-center justify-end gap-2.5 px-4 pt-2 pb-[max(1rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-black/85 via-black/45 to-transparent">
-        {typeof document !== 'undefined' && document.fullscreenEnabled && (
+      {/* Bottom control bar (hidden in fullscreen) */}
+      {!isFullscreen && (
+        <div className="flex items-center justify-end gap-2.5 px-4 pt-2 pb-[max(1rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-black/85 via-black/45 to-transparent">
           <button
             type="button"
-            onClick={toggleFullscreen}
-            aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+            onClick={(e) => {
+              e.stopPropagation();
+              void enterFullscreenMode();
+            }}
+            aria-label="Enter fullscreen"
             className="min-h-[46px] px-4 rounded-xl bg-white/15 hover:bg-white/25 text-white text-[14px] font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
           >
-            {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-            <span>{isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}</span>
+            <Maximize2 className="w-4 h-4" />
+            <span>Fullscreen</span>
           </button>
-        )}
-        <button
-          type="button"
-          onClick={onStop}
-          className="min-h-[46px] px-5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-[14px] font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
-        >
-          <X className="w-4 h-4" />
-          <span>Exit</span>
-        </button>
-      </div>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onStop();
+            }}
+            className="min-h-[46px] px-5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-[14px] font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+          >
+            <X className="w-4 h-4" />
+            <span>Exit</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 }

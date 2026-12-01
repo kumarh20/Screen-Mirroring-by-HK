@@ -15,6 +15,8 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
+import java.util.concurrent.atomic.AtomicBoolean;
+
 @CapacitorPlugin(name = "ScreenMirror")
 public class ScreenMirrorPlugin extends Plugin {
 
@@ -43,9 +45,11 @@ public class ScreenMirrorPlugin extends Plugin {
             return;
         }
 
+        final AtomicBoolean settled = new AtomicBoolean(false);
         ScreenMirrorService.setServiceListener(new ScreenMirrorService.ServiceListener() {
             @Override
             public void onCaptureStarted(int width, int height) {
+                if (!settled.compareAndSet(false, true)) return;
                 JSObject payload = new JSObject();
                 payload.put("mode", "events");
                 payload.put("width", width);
@@ -64,6 +68,7 @@ public class ScreenMirrorPlugin extends Plugin {
 
             @Override
             public void onCaptureError(String message) {
+                if (!settled.compareAndSet(false, true)) return;
                 call.reject(message);
             }
 
@@ -87,9 +92,9 @@ public class ScreenMirrorPlugin extends Plugin {
 
     @PluginMethod
     public void setQuality(PluginCall call) {
-        int maxDim = call.getInt("maxDim", 960);
-        int quality = call.getInt("quality", 76);
-        int intervalMs = call.getInt("intervalMs", 42);
+        int maxDim = call.getInt("maxDim", 1920);
+        int quality = call.getInt("quality", 88);
+        int intervalMs = call.getInt("intervalMs", 34);
         ScreenMirrorService.setQuality(maxDim, quality, (long) intervalMs);
         call.resolve();
     }
@@ -99,7 +104,14 @@ public class ScreenMirrorPlugin extends Plugin {
         ScreenMirrorService.setServiceListener(null);
         Intent stopIntent = new Intent(getContext(), ScreenMirrorService.class);
         stopIntent.setAction(ScreenMirrorService.ACTION_STOP);
-        getContext().startService(stopIntent);
+        try {
+            getContext().startService(stopIntent);
+        } catch (Exception ignored) {
+            try {
+                getContext().stopService(stopIntent);
+            } catch (Exception ignored2) {
+            }
+        }
         call.resolve();
     }
 }

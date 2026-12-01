@@ -47,7 +47,7 @@ public class ScreenMirrorService extends Service {
 
     private static final String CHANNEL_ID = "screen_mirror_capture";
     private static final int NOTIFICATION_ID = 4001;
-    private static final int VIRTUAL_MAX_DIM = 960;
+    private static final int VIRTUAL_MAX_DIM = 1920;
 
     public interface ServiceListener {
         void onCaptureStarted(int width, int height);
@@ -58,9 +58,9 @@ public class ScreenMirrorService extends Service {
 
     private static volatile ServiceListener serviceListener;
     private static volatile boolean capturing = false;
-    private static volatile int targetMaxDim = 960;
-    private static volatile int jpegQuality = 76;
-    private static volatile long minFrameIntervalMs = 42L;
+    private static volatile int targetMaxDim = 1920;
+    private static volatile int jpegQuality = 88;
+    private static volatile long minFrameIntervalMs = 34L;
 
     public static void setServiceListener(@Nullable ServiceListener listener) {
         serviceListener = listener;
@@ -72,8 +72,8 @@ public class ScreenMirrorService extends Service {
 
     public static void setQuality(int maxDim, int quality, long intervalMs) {
         targetMaxDim = Math.max(360, Math.min(VIRTUAL_MAX_DIM, maxDim));
-        jpegQuality = Math.max(35, Math.min(85, quality));
-        minFrameIntervalMs = Math.max(35L, Math.min(150L, intervalMs));
+        jpegQuality = Math.max(35, Math.min(92, quality));
+        minFrameIntervalMs = Math.max(30L, Math.min(300L, intervalMs));
     }
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -137,7 +137,7 @@ public class ScreenMirrorService extends Service {
             }
 
             // Reset quality to max adaptive preset at start
-            setQuality(960, 76, 42L);
+            setQuality(1920, 88, 34L);
             startForegroundWithNotification();
             acquireLocks();
             startCapturePipeline(resultCode, resultData);

@@ -32,18 +32,24 @@ const ICE_SERVERS: RTCConfiguration = {
   ],
 };
 
-type QualityTier = 'high' | 'medium' | 'low';
+type QualityTier = 'high' | 'medium' | 'low' | 'saver';
 
+// Prioritize resolution & crisp text over raw FPS when bandwidth drops
 const NATIVE_QUALITY_TIERS: Record<QualityTier, CaptureQualityOptions> = {
-  high: { maxDim: 800, quality: 72, intervalMs: 45 },
-  medium: { maxDim: 600, quality: 55, intervalMs: 70 },
-  low: { maxDim: 420, quality: 38, intervalMs: 110 },
+  high: { maxDim: 1920, quality: 88, intervalMs: 34 },
+  medium: { maxDim: 1440, quality: 78, intervalMs: 65 },
+  low: { maxDim: 1080, quality: 68, intervalMs: 140 },
+  saver: { maxDim: 900, quality: 62, intervalMs: 220 },
 };
 
-const WEB_BITRATE_TIERS: Record<QualityTier, { maxBitrate: number; scaleDown: number }> = {
-  high: { maxBitrate: 3_500_000, scaleDown: 1 },
-  medium: { maxBitrate: 1_400_000, scaleDown: 1.25 },
-  low: { maxBitrate: 550_000, scaleDown: 1.75 },
+const WEB_BITRATE_TIERS: Record<
+  QualityTier,
+  { maxBitrate: number; scaleDown: number; maxFramerate: number }
+> = {
+  high: { maxBitrate: 5_000_000, scaleDown: 1, maxFramerate: 30 },
+  medium: { maxBitrate: 1_800_000, scaleDown: 1, maxFramerate: 18 },
+  low: { maxBitrate: 750_000, scaleDown: 1.25, maxFramerate: 10 },
+  saver: { maxBitrate: 380_000, scaleDown: 1.5, maxFramerate: 6 },
 };
 
 // 16 KB max per RTCDataChannel message ensures universal WebKit <-> Chrome/Firefox SCTP delivery
@@ -187,6 +193,9 @@ export function useScreenMirror() {
   const hasRemoteFramesRef = useRef(false);
   const pendingRemoteBlobRef = useRef<Blob | null>(null);
   const latestNativeBytesRef = useRef<Uint8Array | null>(null);
+  const lastSentSignatureRef = useRef<string | null>(null);
+  const lastSentAtRef = useRef(0);
+  const pendingFlushTimerRef = useRef<number | null>(null);
   const nextFrameIdRef = useRef(1);
   const rxAssemblyRef = useRef<{
     frameId: number;
@@ -226,6 +235,8 @@ export function useScreenMirror() {
               canvas.width = bitmap.width;
               canvas.height = bitmap.height;
             }
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
             ctx.drawImage(bitmap, 0, 0);
             bitmap.close();
             drawnWithBitmap = true;
@@ -242,6 +253,8 @@ export function useScreenMirror() {
                 canvas.width = img.naturalWidth || 540;
                 canvas.height = img.naturalHeight || 960;
               }
+              ctx.imageSmoothingEnabled = true;
+              ctx.imageSmoothingQuality = 'high';
               ctx.drawImage(img, 0, 0);
               if (source instanceof Blob) URL.revokeObjectURL(url);
               resolve();
@@ -278,37 +291,74 @@ export function useScreenMirror() {
     localPreviewCanvasRef.current = canvas;
   }, []);
 
-  const sendNativeFrameOverChannel = useCallback((jpegBytes: Uint8Array) => {
-    const dc = frameChannelRef.current;
-    if (!dc || dc.readyState !== 'open') return;
-    if (dc.bufferedAmount > 140_000) {
-      congestedFramesRef.current += 1;
-      return;
+  const computeFrameSignature = (bytes: Uint8Array): string => {
+    const len = bytes.byteLength;
+    if (len < 32) return String(len);
+    const step = Math.max(1, Math.floor(len / 24));
+    let hash = len;
+    for (let i = 0; i < len; i += step) {
+      hash = ((hash << 5) - hash + bytes[i]) | 0;
     }
-    try {
-      const frameId = nextFrameIdRef.current++;
-      const totalChunks = Math.max(
-        1,
-        Math.ceil(jpegBytes.byteLength / FRAME_CHUNK_SIZE)
-      );
-      for (let idx = 0; idx < totalChunks; idx += 1) {
-        const start = idx * FRAME_CHUNK_SIZE;
-        const end = Math.min(jpegBytes.byteLength, start + FRAME_CHUNK_SIZE);
-        const sliceLen = end - start;
-        const packet = new Uint8Array(FRAME_HEADER_BYTES + sliceLen);
-        packet[0] = 0x48; // 'H'
-        packet[1] = 0x4b; // 'K'
-        const view = new DataView(packet.buffer);
-        view.setUint32(2, frameId, false);
-        view.setUint16(6, idx, false);
-        view.setUint16(8, totalChunks, false);
-        packet.set(jpegBytes.subarray(start, end), FRAME_HEADER_BYTES);
-        dc.send(packet.buffer);
+    return `${len}:${hash}:${bytes[len - 4]}`;
+  };
+
+  const sendNativeFrameOverChannel = useCallback(
+    (jpegBytes: Uint8Array, forceSend = false) => {
+      const dc = frameChannelRef.current;
+      if (!dc || dc.readyState !== 'open') return;
+
+      const now = Date.now();
+      const sig = computeFrameSignature(jpegBytes);
+      // Skip duplicate static frames for 1.1s to save ~95% bandwidth on weak networks
+      if (
+        !forceSend &&
+        sig === lastSentSignatureRef.current &&
+        now - lastSentAtRef.current < 1100
+      ) {
+        return;
       }
-    } catch {
-      congestedFramesRef.current += 1;
-    }
-  }, []);
+
+      if (dc.bufferedAmount > 750_000) {
+        congestedFramesRef.current += 1;
+        if (pendingFlushTimerRef.current === null) {
+          pendingFlushTimerRef.current = window.setTimeout(() => {
+            pendingFlushTimerRef.current = null;
+            if (latestNativeBytesRef.current) {
+              sendNativeFrameOverChannel(latestNativeBytesRef.current, true);
+            }
+          }, 110);
+        }
+        return;
+      }
+
+      try {
+        const frameId = nextFrameIdRef.current++;
+        const totalChunks = Math.max(
+          1,
+          Math.ceil(jpegBytes.byteLength / FRAME_CHUNK_SIZE)
+        );
+        for (let idx = 0; idx < totalChunks; idx += 1) {
+          const start = idx * FRAME_CHUNK_SIZE;
+          const end = Math.min(jpegBytes.byteLength, start + FRAME_CHUNK_SIZE);
+          const sliceLen = end - start;
+          const packet = new Uint8Array(FRAME_HEADER_BYTES + sliceLen);
+          packet[0] = 0x48; // 'H'
+          packet[1] = 0x4b; // 'K'
+          const view = new DataView(packet.buffer);
+          view.setUint32(2, frameId, false);
+          view.setUint16(6, idx, false);
+          view.setUint16(8, totalChunks, false);
+          packet.set(jpegBytes.subarray(start, end), FRAME_HEADER_BYTES);
+          dc.send(packet.buffer);
+        }
+        lastSentSignatureRef.current = sig;
+        lastSentAtRef.current = now;
+      } catch {
+        congestedFramesRef.current += 1;
+      }
+    },
+    []
+  );
 
   const triggerSearchPulse = useCallback(() => {
     setIsSearching(true);
@@ -336,7 +386,7 @@ export function useScreenMirror() {
       if (qualityTierRef.current === tier) return;
       qualityTierRef.current = tier;
 
-      const low = tier === 'low';
+      const low = tier === 'low' || tier === 'saver';
       setIsLowNetwork(low);
       sendNetStatusToPeer(low);
 
@@ -357,7 +407,9 @@ export function useScreenMirror() {
           }
           params.encodings[0].maxBitrate = preset.maxBitrate;
           params.encodings[0].scaleResolutionDownBy = preset.scaleDown;
-          params.degradationPreference = 'balanced';
+          params.encodings[0].maxFramerate = preset.maxFramerate;
+          params.degradationPreference =
+            tier === 'high' ? 'balanced' : 'maintain-resolution';
           await videoSender.setParameters(params);
         } catch {
           // Some browsers restrict runtime parameter updates
@@ -392,7 +444,12 @@ export function useScreenMirror() {
               if (typeof report.currentRoundTripTime === 'number') {
                 rttMs = Math.max(rttMs, report.currentRoundTripTime * 1000);
               }
-              if (typeof report.availableOutgoingBitrate === 'number') {
+              if (
+                role === 'sender' &&
+                !isNativeSessionRef.current &&
+                typeof report.availableOutgoingBitrate === 'number' &&
+                report.availableOutgoingBitrate > 0
+              ) {
                 outBitrate = report.availableOutgoingBitrate;
               }
             }
@@ -424,25 +481,45 @@ export function useScreenMirror() {
         const droppedBurst = congestedFramesRef.current;
         congestedFramesRef.current = 0;
 
+        const isSevere =
+          dcBuffered > 1_200_000 ||
+          droppedBurst >= 6 ||
+          rttMs > 450 ||
+          lossRate > 0.08 ||
+          outBitrate < 420_000;
+
         const isWeak =
-          dcBuffered > 180_000 ||
-          droppedBurst >= 3 ||
-          rttMs > 280 ||
-          lossRate > 0.04 ||
-          outBitrate < 750_000;
+          !isSevere &&
+          (dcBuffered > 850_000 ||
+            droppedBurst >= 4 ||
+            rttMs > 280 ||
+            lossRate > 0.04 ||
+            outBitrate < 780_000);
 
         const isModerate =
+          !isSevere &&
           !isWeak &&
-          (dcBuffered > 85_000 ||
-            droppedBurst >= 1 ||
+          (dcBuffered > 500_000 ||
+            droppedBurst >= 2 ||
             rttMs > 180 ||
             lossRate > 0.015 ||
             outBitrate < 1_600_000);
 
         if (role === 'sender') {
-          if (isWeak) {
+          if (isSevere) {
             healthyStreakRef.current = 0;
-            await applySenderTier(pc, 'low');
+            const nextDown: QualityTier =
+              qualityTierRef.current === 'high'
+                ? 'medium'
+                : qualityTierRef.current === 'medium'
+                ? 'low'
+                : 'saver';
+            await applySenderTier(pc, nextDown);
+          } else if (isWeak) {
+            healthyStreakRef.current = 0;
+            if (qualityTierRef.current === 'high' || qualityTierRef.current === 'medium') {
+              await applySenderTier(pc, 'low');
+            }
           } else if (isModerate) {
             healthyStreakRef.current = 0;
             if (qualityTierRef.current === 'high') {
@@ -452,7 +529,9 @@ export function useScreenMirror() {
             healthyStreakRef.current += 1;
             if (healthyStreakRef.current >= 3) {
               healthyStreakRef.current = 0;
-              if (qualityTierRef.current === 'low') {
+              if (qualityTierRef.current === 'saver') {
+                await applySenderTier(pc, 'low');
+              } else if (qualityTierRef.current === 'low') {
                 await applySenderTier(pc, 'medium');
               } else if (qualityTierRef.current === 'medium') {
                 await applySenderTier(pc, 'high');
@@ -461,7 +540,7 @@ export function useScreenMirror() {
           }
         } else {
           // Receiver side local loss/RTT detection in addition to sender signal
-          if (isWeak) {
+          if (isSevere || isWeak) {
             setIsLowNetwork(true);
           } else if (!isModerate && rttMs > 0 && rttMs < 180 && lossRate < 0.01) {
             setIsLowNetwork(false);
@@ -475,6 +554,13 @@ export function useScreenMirror() {
   const cleanupWebRTC = useCallback(() => {
     pendingIceRef.current = [];
     isNativeSessionRef.current = false;
+
+    if (pendingFlushTimerRef.current !== null) {
+      window.clearTimeout(pendingFlushTimerRef.current);
+      pendingFlushTimerRef.current = null;
+    }
+    lastSentSignatureRef.current = null;
+    lastSentAtRef.current = 0;
 
     if (statsTimerRef.current !== null) {
       window.clearInterval(statsTimerRef.current);
@@ -821,7 +907,7 @@ export function useScreenMirror() {
             frameChannel.binaryType = 'arraybuffer';
             frameChannel.onopen = () => {
               if (latestNativeBytesRef.current) {
-                sendNativeFrameOverChannel(latestNativeBytesRef.current);
+                sendNativeFrameOverChannel(latestNativeBytesRef.current, true);
               }
             };
             frameChannelRef.current = frameChannel;
@@ -847,8 +933,15 @@ export function useScreenMirror() {
       onOffer: async (payload) => {
         if (!mounted) return;
         try {
-          const pc = createPeerConnection(payload.fromId);
-          startAdaptiveNetworkMonitor(pc, 'receiver');
+          const canReusePc =
+            pcRef.current &&
+            pcRef.current.signalingState !== 'closed' &&
+            activePeerRef.current?.id === payload.fromId &&
+            sessionStateRef.current === 'receiving';
+          const pc = canReusePc ? pcRef.current! : createPeerConnection(payload.fromId);
+          if (!canReusePc) {
+            startAdaptiveNetworkMonitor(pc, 'receiver');
+          }
 
           await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
 
@@ -1075,6 +1168,13 @@ export function useScreenMirror() {
 
       const [videoTrack] = stream.getVideoTracks();
       if (videoTrack) {
+        if ('contentHint' in videoTrack) {
+          try {
+            videoTrack.contentHint = 'text';
+          } catch {
+            // ignore if read-only in older browser
+          }
+        }
         videoTrack.onended = () => {
           const peer = activePeerRef.current;
           if (peer) {
