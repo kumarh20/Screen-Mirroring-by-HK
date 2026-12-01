@@ -67,6 +67,14 @@ public class ScreenMirrorPlugin extends Plugin {
             }
 
             @Override
+            public void onCaptureIssue(String message, boolean resolved) {
+                JSObject issueData = new JSObject();
+                issueData.put("message", message);
+                issueData.put("resolved", resolved);
+                notifyListeners("captureIssue", issueData);
+            }
+
+            @Override
             public void onCaptureError(String message) {
                 if (!settled.compareAndSet(false, true)) return;
                 call.reject(message);

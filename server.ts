@@ -230,6 +230,14 @@ async function startServer() {
       });
     });
 
+    socket.on('mirror:ice-restart', (payload?: { targetId?: string }) => {
+      if (!payload?.targetId) return;
+      if (activePairs.get(socket.id) !== payload.targetId) return;
+      io.to(payload.targetId).emit('mirror:ice-restart', {
+        fromId: socket.id,
+      });
+    });
+
     socket.on('mirror:stop', (payload?: { targetId?: string }) => {
       const targetId = payload?.targetId || activePairs.get(socket.id);
       clearPairFor(socket.id, true);

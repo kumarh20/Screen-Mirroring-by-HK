@@ -15,6 +15,7 @@ export interface SignalingHandlers {
   onOffer: (payload: { fromId: string; sdp: RTCSessionDescriptionInit }) => void;
   onAnswer: (payload: { fromId: string; sdp: RTCSessionDescriptionInit }) => void;
   onIceCandidate: (payload: { fromId: string; candidate: RTCIceCandidateInit }) => void;
+  onIceRestartRequest: (payload: { fromId: string }) => void;
   onEnded: (payload: { byId: string }) => void;
 }
 
@@ -30,6 +31,7 @@ export interface SignalingClient {
   sendOffer: (targetId: string, sdp: RTCSessionDescriptionInit) => void;
   sendAnswer: (targetId: string, sdp: RTCSessionDescriptionInit) => void;
   sendIceCandidate: (targetId: string, candidate: RTCIceCandidateInit) => void;
+  requestIceRestart: (targetId: string) => void;
   stopMirror: (targetId: string) => void;
   disconnect: () => void;
 }
@@ -97,6 +99,7 @@ function createSocketIoSignaling(
   socket.on('webrtc:offer', (p) => handlers.onOffer(p));
   socket.on('webrtc:answer', (p) => handlers.onAnswer(p));
   socket.on('webrtc:ice-candidate', (p) => handlers.onIceCandidate(p));
+  socket.on('mirror:ice-restart', (p) => handlers.onIceRestartRequest(p));
   socket.on('mirror:ended', (p) => handlers.onEnded(p));
 
   return {
@@ -126,6 +129,7 @@ function createSocketIoSignaling(
     sendAnswer: (targetId, sdp) => socket.emit('webrtc:answer', { targetId, sdp }),
     sendIceCandidate: (targetId, candidate) =>
       socket.emit('webrtc:ice-candidate', { targetId, candidate }),
+    requestIceRestart: (targetId) => socket.emit('mirror:ice-restart', { targetId }),
     stopMirror: (targetId) => socket.emit('mirror:stop', { targetId }),
     disconnect: () => {
       socket.disconnect();
@@ -359,6 +363,9 @@ function createMqttSignaling(
                 handlers.onIceCandidate({ fromId: msg.fromId, candidate: msg.candidate });
               }
               break;
+            case 'mirror:ice-restart':
+              handlers.onIceRestartRequest({ fromId: msg.fromId });
+              break;
           }
         } catch {
           // ignore invalid signal message
@@ -382,8 +389,22 @@ function createMqttSignaling(
       client.publish(selfPresenceTopic, '', { qos: 0, retain: true });
     }
   };
+  const ensureConnectedOnResume = () => {
+    if (disposed) return;
+    if (document.visibilityState === 'visible' && !client?.connected) {
+      connectBroker(brokerIdx);
+    }
+  };
+  const handleOnline = () => {
+    if (disposed) return;
+    if (!client?.connected) {
+      connectBroker(brokerIdx);
+    }
+  };
   window.addEventListener('pagehide', handlePageHide);
   window.addEventListener('beforeunload', handlePageHide);
+  window.addEventListener('online', handleOnline);
+  document.addEventListener('visibilitychange', ensureConnectedOnResume);
 
   return {
     register: (name, platform) => {
@@ -429,6 +450,7 @@ function createMqttSignaling(
     sendAnswer: (targetId, sdp) => publishSignal(targetId, 'webrtc:answer', { sdp }),
     sendIceCandidate: (targetId, candidate) =>
       publishSignal(targetId, 'webrtc:ice-candidate', { candidate }),
+    requestIceRestart: (targetId) => publishSignal(targetId, 'mirror:ice-restart'),
     stopMirror: (targetId) => {
       currentBusy = false;
       publishPresence();
@@ -438,6 +460,8 @@ function createMqttSignaling(
       disposed = true;
       window.removeEventListener('pagehide', handlePageHide);
       window.removeEventListener('beforeunload', handlePageHide);
+      window.removeEventListener('online', handleOnline);
+      document.removeEventListener('visibilitychange', ensureConnectedOnResume);
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       if (heartbeatTimer !== null) window.clearInterval(heartbeatTimer);
       if (pruneTimer !== null) window.clearInterval(pruneTimer);

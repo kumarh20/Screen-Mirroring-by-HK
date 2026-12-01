@@ -41,6 +41,8 @@ public class ScreenMirrorPlugin: CAPPlugin, CAPBridgedPlugin {
     private var pickerOverlay: UIView?
     private var audioPlayer: AVAudioPlayer?
     private var audioInterruptionObserver: NSObjectProtocol?
+    private var audioRouteChangeObserver: NSObjectProtocol?
+    private var hasActiveExtensionIssue = false
     private var observersRegistered = false
 
     @objc func startCapture(_ call: CAPPluginCall) {
@@ -106,6 +108,13 @@ public class ScreenMirrorPlugin: CAPPlugin, CAPBridgedPlugin {
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.isCapturing else { return }
             self.dismissBroadcastPickerOverlay()
+            if self.hasActiveExtensionIssue {
+                self.hasActiveExtensionIssue = false
+                self.notifyListeners("captureIssue", data: [
+                    "message": "",
+                    "resolved": true
+                ])
+            }
 
             if let call = self.pendingCall {
                 self.pendingCall = nil
@@ -147,6 +156,7 @@ public class ScreenMirrorPlugin: CAPPlugin, CAPBridgedPlugin {
     private func stopCaptureInternal(notifyExtensionStop: Bool) {
         isCapturing = false
         isDispatchingFrame = false
+        hasActiveExtensionIssue = false
         dismissBroadcastPickerOverlay()
 
         if notifyExtensionStop {
@@ -372,6 +382,14 @@ public class ScreenMirrorPlugin: CAPPlugin, CAPBridgedPlugin {
             }
 
             if isComplete || error != nil {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.isCapturing else { return }
+                    self.hasActiveExtensionIssue = true
+                    self.notifyListeners("captureIssue", data: [
+                        "message": "iOS broadcast paused — open Control Center if stopped",
+                        "resolved": false
+                    ])
+                }
                 return
             }
 
@@ -533,6 +551,19 @@ public class ScreenMirrorPlugin: CAPPlugin, CAPBridgedPlugin {
                     }
                 }
             }
+            if audioRouteChangeObserver == nil {
+                audioRouteChangeObserver = NotificationCenter.default.addObserver(
+                    forName: AVAudioSession.routeChangeNotification,
+                    object: session,
+                    queue: .main
+                ) { [weak self] _ in
+                    guard let self = self, self.isCapturing else { return }
+                    if self.audioPlayer?.isPlaying == false {
+                        try? AVAudioSession.sharedInstance().setActive(true)
+                        self.audioPlayer?.play()
+                    }
+                }
+            }
         } catch {
             // Non-fatal: continue even if audio session could not activate
         }
@@ -542,6 +573,10 @@ public class ScreenMirrorPlugin: CAPPlugin, CAPBridgedPlugin {
         if let observer = audioInterruptionObserver {
             NotificationCenter.default.removeObserver(observer)
             audioInterruptionObserver = nil
+        }
+        if let routeObserver = audioRouteChangeObserver {
+            NotificationCenter.default.removeObserver(routeObserver)
+            audioRouteChangeObserver = nil
         }
         audioPlayer?.stop()
         audioPlayer = nil

@@ -18,3 +18,9 @@ export interface ActivePeer {
   id: string;
   name: string;
 }
+
+export interface StreamIssue {
+  message: string;
+  severity: 'warning' | 'error';
+}
+

@@ -52,6 +52,7 @@ public class ScreenMirrorService extends Service {
     public interface ServiceListener {
         void onCaptureStarted(int width, int height);
         void onFrame(String base64Jpeg, int width, int height);
+        void onCaptureIssue(String message, boolean resolved);
         void onCaptureError(String message);
         void onCaptureStopped();
     }
@@ -300,6 +301,9 @@ public class ScreenMirrorService extends Service {
             projectionCallback = new MediaProjection.Callback() {
                 @Override
                 public void onStop() {
+                    if (running.get()) {
+                        notifyIssue("Android stopped screen projection — restart share if paused", false);
+                    }
                     stopSelfAndCleanup(true);
                 }
             };
@@ -330,10 +334,14 @@ public class ScreenMirrorService extends Service {
                     } finally {
                         encoding.set(false);
                     }
-                } catch (Exception ignored) {
+                } catch (Throwable err) {
+                    notifyIssue("Frame capture hiccup — recovering...", false);
                 } finally {
                     if (image != null) {
-                        image.close();
+                        try {
+                            image.close();
+                        } catch (Exception ignored) {
+                        }
                     }
                 }
             }, captureHandler);
@@ -473,6 +481,13 @@ public class ScreenMirrorService extends Service {
             if (listener != null) {
                 mainHandler.post(listener::onCaptureStopped);
             }
+        }
+    }
+
+    private void notifyIssue(String message, boolean resolved) {
+        ServiceListener listener = serviceListener;
+        if (listener != null) {
+            mainHandler.post(() -> listener.onCaptureIssue(message, resolved));
         }
     }
 

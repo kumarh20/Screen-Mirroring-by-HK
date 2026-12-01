@@ -26,7 +26,7 @@ export default function App() {
     localStream,
     remoteStream,
     hasRemoteFrames,
-    isLowNetwork,
+    streamIssue,
     registerRemoteCanvas,
     registerLocalPreviewCanvas,
     refreshDevices,
@@ -134,7 +134,7 @@ export default function App() {
             localStream={localStream}
             remoteStream={remoteStream}
             hasRemoteFrames={hasRemoteFrames}
-            isLowNetwork={isLowNetwork}
+            streamIssue={streamIssue}
             registerRemoteCanvas={registerRemoteCanvas}
             registerLocalPreviewCanvas={registerLocalPreviewCanvas}
             onStop={stopMirroring}

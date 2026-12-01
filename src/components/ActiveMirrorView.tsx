@@ -1,6 +1,6 @@
-import { Maximize2, Radio, StopCircle, WifiOff, X } from 'lucide-react';
+import { AlertTriangle, Maximize2, Radio, StopCircle, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import type { ActivePeer, MirrorSessionState } from '../types';
+import type { ActivePeer, MirrorSessionState, StreamIssue } from '../types';
 
 interface ActiveMirrorViewProps {
   sessionState: Exclude<MirrorSessionState, 'idle'>;
@@ -8,7 +8,7 @@ interface ActiveMirrorViewProps {
   localStream: MediaStream | null;
   remoteStream: MediaStream | null;
   hasRemoteFrames: boolean;
-  isLowNetwork: boolean;
+  streamIssue: StreamIssue | null;
   registerRemoteCanvas: (canvas: HTMLCanvasElement | null) => void;
   registerLocalPreviewCanvas: (canvas: HTMLCanvasElement | null) => void;
   onStop: () => void;
@@ -20,7 +20,7 @@ export function ActiveMirrorView({
   localStream,
   remoteStream,
   hasRemoteFrames,
-  isLowNetwork,
+  streamIssue,
   registerRemoteCanvas,
   registerLocalPreviewCanvas,
   onStop,
@@ -185,13 +185,21 @@ export function ActiveMirrorView({
   if (sessionState === 'sharing') {
     return (
       <section className="rounded-[26px] bg-[#D8EEFF] p-3.5 shadow-[0_14px_34px_rgba(43,100,246,0.12)] max-w-lg mx-auto w-full space-y-2.5">
-        {isLowNetwork && (
+        {streamIssue && (
           <div
             role="status"
-            className="rounded-2xl bg-amber-50 border border-amber-200 px-3.5 py-2 flex items-center justify-center gap-2 text-[13px] font-semibold text-amber-800"
+            className={`rounded-2xl border px-3.5 py-2 flex items-center justify-center gap-2 text-[13px] font-semibold ${
+              streamIssue.severity === 'error'
+                ? 'bg-red-50 border-red-200 text-red-800'
+                : 'bg-amber-50 border-amber-200 text-amber-800'
+            }`}
           >
-            <WifiOff className="w-4 h-4 text-amber-600 shrink-0" />
-            <span>Low network</span>
+            <AlertTriangle
+              className={`w-4 h-4 shrink-0 ${
+                streamIssue.severity === 'error' ? 'text-red-600' : 'text-amber-600'
+              }`}
+            />
+            <span className="truncate">{streamIssue.message}</span>
           </div>
         )}
 
@@ -260,26 +268,34 @@ export function ActiveMirrorView({
             </p>
           </div>
 
-          {isLowNetwork && (
+          {streamIssue && (
             <div
               role="status"
-              className="shrink-0 rounded-xl bg-amber-500/90 px-3 py-1.5 flex items-center gap-1.5 text-[12px] font-semibold text-slate-950 shadow-sm"
+              className={`shrink-0 max-w-[65%] rounded-xl px-3 py-1.5 flex items-center gap-1.5 text-[12px] font-semibold shadow-sm ${
+                streamIssue.severity === 'error'
+                  ? 'bg-red-500/95 text-white'
+                  : 'bg-amber-500/95 text-slate-950'
+              }`}
             >
-              <WifiOff className="w-3.5 h-3.5 shrink-0" />
-              <span>Low network</span>
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">{streamIssue.message}</span>
             </div>
           )}
         </div>
       )}
 
-      {/* Short Low network indicator when in fullscreen */}
-      {isFullscreen && isLowNetwork && (
+      {/* Live diagnostic notifier when in fullscreen */}
+      {isFullscreen && streamIssue && (
         <div
           role="status"
-          className="pointer-events-none absolute top-[max(0.75rem,env(safe-area-inset-top))] left-1/2 -translate-x-1/2 z-20 rounded-xl bg-amber-500/90 px-3 py-1 flex items-center gap-1.5 text-[12px] font-semibold text-slate-950 shadow-md"
+          className={`pointer-events-none absolute top-[max(0.75rem,env(safe-area-inset-top))] left-1/2 -translate-x-1/2 z-20 max-w-[85vw] rounded-xl px-3 py-1 flex items-center gap-1.5 text-[12px] font-semibold shadow-md ${
+            streamIssue.severity === 'error'
+              ? 'bg-red-500/95 text-white'
+              : 'bg-amber-500/95 text-slate-950'
+          }`}
         >
-          <WifiOff className="w-3.5 h-3.5 shrink-0" />
-          <span>Low network</span>
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">{streamIssue.message}</span>
         </div>
       )}
 

@@ -19,6 +19,11 @@ export interface CaptureQualityOptions {
   intervalMs: number;
 }
 
+export interface CaptureIssueEvent {
+  message: string;
+  resolved?: boolean;
+}
+
 interface ScreenMirrorNativePlugin {
   startCapture: () => Promise<StartCaptureResult>;
   setQuality: (options: CaptureQualityOptions) => Promise<void>;
@@ -30,6 +35,10 @@ interface ScreenMirrorNativePlugin {
     ((
       eventName: 'screenFrame',
       listenerFunc: (data: ScreenFrameEvent) => void
+    ) => Promise<PluginListenerHandle>) &
+    ((
+      eventName: 'captureIssue',
+      listenerFunc: (data: CaptureIssueEvent) => void
     ) => Promise<PluginListenerHandle>);
 }
 
@@ -78,11 +87,18 @@ function startSilentWebAudioKeepAlive(): () => void {
     osc.connect(gain);
     gain.connect(ctx.destination);
     osc.start();
-    if (ctx.state === 'suspended') {
-      void ctx.resume().catch(() => {});
-    }
+    let closed = false;
+    const resumeIfNeeded = () => {
+      if (!closed && ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+    };
+    ctx.onstatechange = resumeIfNeeded;
+    resumeIfNeeded();
 
     return () => {
+      closed = true;
+      ctx.onstatechange = null;
       try {
         osc.stop();
         osc.disconnect();
@@ -105,7 +121,8 @@ export interface NativeDirectFrameSession {
 
 export async function startNativeDirectFrameStream(
   onFrame: (jpegBytes: Uint8Array, base64: string, width: number, height: number) => void,
-  onSystemStopped: () => void
+  onSystemStopped: () => void,
+  onCaptureIssue?: (issue: CaptureIssueEvent) => void
 ): Promise<NativeDirectFrameSession> {
   const stopWebAudio = startSilentWebAudioKeepAlive();
 
@@ -120,6 +137,7 @@ export async function startNativeDirectFrameStream(
   let stopped = false;
   let stopListenerHandle: PluginListenerHandle | null = null;
   let frameListenerHandle: PluginListenerHandle | null = null;
+  let issueListenerHandle: PluginListenerHandle | null = null;
 
   const stopNative = async () => {
     if (stopped) return;
@@ -129,6 +147,11 @@ export async function startNativeDirectFrameStream(
     if (frameListenerHandle) {
       await frameListenerHandle.remove().catch(() => {});
       frameListenerHandle = null;
+    }
+
+    if (issueListenerHandle) {
+      await issueListenerHandle.remove().catch(() => {});
+      issueListenerHandle = null;
     }
 
     if (stopListenerHandle) {
@@ -143,6 +166,12 @@ export async function startNativeDirectFrameStream(
     if (!stopped) {
       void stopNative();
       onSystemStopped();
+    }
+  });
+
+  issueListenerHandle = await ScreenMirror.addListener('captureIssue', (evt) => {
+    if (!stopped && evt && onCaptureIssue) {
+      onCaptureIssue(evt);
     }
   });
 

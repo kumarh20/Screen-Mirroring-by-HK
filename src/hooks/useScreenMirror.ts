@@ -12,6 +12,7 @@ import type {
   DevicePlatform,
   IncomingRequest,
   MirrorSessionState,
+  StreamIssue,
 } from '../types';
 
 const ICE_SERVERS: RTCConfiguration = {
@@ -98,6 +99,7 @@ export function useScreenMirror() {
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
   const [hasRemoteFrames, setHasRemoteFrames] = useState(false);
   const [isLowNetwork, setIsLowNetwork] = useState(false);
+  const [diagnosticIssue, setDiagnosticIssue] = useState<StreamIssue | null>(null);
 
   const platform = useMemo(() => detectPlatform(), []);
   const isNativeMobile = useMemo(() => isNativeMobileApp(), []);
@@ -181,6 +183,13 @@ export function useScreenMirror() {
   const stopNativeCaptureRef = useRef<(() => Promise<void>) | null>(null);
   const isNativeSessionRef = useRef(false);
   const statsTimerRef = useRef<number | null>(null);
+  const heartbeatTimerRef = useRef<number | null>(null);
+  const watchdogTimerRef = useRef<number | null>(null);
+  const disconnectTimerRef = useRef<number | null>(null);
+  const lastRxActivityAtRef = useRef<number>(0);
+  const bufferStuckSinceRef = useRef<number | null>(null);
+  const iceRetryCountRef = useRef(0);
+  const lastIceRestartAtRef = useRef(0);
   const qualityTierRef = useRef<QualityTier>('high');
   const healthyStreakRef = useRef(0);
   const congestedFramesRef = useRef(0);
@@ -247,6 +256,15 @@ export function useScreenMirror() {
         if (!drawnWithBitmap) {
           const url = source instanceof Blob ? URL.createObjectURL(source) : source;
           await new Promise<void>((resolve) => {
+            let settled = false;
+            const finish = () => {
+              if (settled) return;
+              settled = true;
+              window.clearTimeout(safetyTimer);
+              if (source instanceof Blob) URL.revokeObjectURL(url);
+              resolve();
+            };
+            const safetyTimer = window.setTimeout(finish, 1500);
             const img = new Image();
             img.onload = () => {
               if (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight) {
@@ -256,13 +274,9 @@ export function useScreenMirror() {
               ctx.imageSmoothingEnabled = true;
               ctx.imageSmoothingQuality = 'high';
               ctx.drawImage(img, 0, 0);
-              if (source instanceof Blob) URL.revokeObjectURL(url);
-              resolve();
+              finish();
             };
-            img.onerror = () => {
-              if (source instanceof Blob) URL.revokeObjectURL(url);
-              resolve();
-            };
+            img.onerror = finish;
             img.src = url;
           });
         }
@@ -559,8 +573,24 @@ export function useScreenMirror() {
       window.clearTimeout(pendingFlushTimerRef.current);
       pendingFlushTimerRef.current = null;
     }
+    if (disconnectTimerRef.current !== null) {
+      window.clearTimeout(disconnectTimerRef.current);
+      disconnectTimerRef.current = null;
+    }
+    if (heartbeatTimerRef.current !== null) {
+      window.clearInterval(heartbeatTimerRef.current);
+      heartbeatTimerRef.current = null;
+    }
+    if (watchdogTimerRef.current !== null) {
+      window.clearInterval(watchdogTimerRef.current);
+      watchdogTimerRef.current = null;
+    }
     lastSentSignatureRef.current = null;
     lastSentAtRef.current = 0;
+    lastRxActivityAtRef.current = 0;
+    bufferStuckSinceRef.current = null;
+    iceRetryCountRef.current = 0;
+    lastIceRestartAtRef.current = 0;
 
     if (statsTimerRef.current !== null) {
       window.clearInterval(statsTimerRef.current);
@@ -603,6 +633,8 @@ export function useScreenMirror() {
     if (localStreamRef.current) {
       localStreamRef.current.getTracks().forEach((track) => {
         track.onended = null;
+        track.onmute = null;
+        track.onunmute = null;
         track.stop();
       });
       localStreamRef.current = null;
@@ -622,6 +654,7 @@ export function useScreenMirror() {
     rxAssemblyRef.current = null;
     setHasRemoteFrames(false);
     setIsLowNetwork(false);
+    setDiagnosticIssue(null);
   }, []);
 
   const resetToIdle = useCallback(
@@ -651,20 +684,165 @@ export function useScreenMirror() {
     resetToIdle();
   }, [resetToIdle]);
 
-  const attachControlChannel = useCallback((channel: RTCDataChannel) => {
-    controlChannelRef.current = channel;
-    channel.onmessage = (evt) => {
-      if (typeof evt.data !== 'string') return;
-      try {
-        const msg = JSON.parse(evt.data) as { type?: string; low?: boolean };
-        if (msg.type === 'net') {
-          setIsLowNetwork(Boolean(msg.low));
+  const triggerIceRestart = useCallback(
+    (peerId: string, reasonMessage: string) => {
+      const pc = pcRef.current;
+      if (!pc || pc.signalingState === 'closed') return false;
+
+      const now = Date.now();
+      if (now - lastIceRestartAtRef.current < 6000) return true;
+      if (iceRetryCountRef.current >= 6) return false;
+
+      lastIceRestartAtRef.current = now;
+      iceRetryCountRef.current += 1;
+      setDiagnosticIssue({ message: reasonMessage, severity: 'warning' });
+
+      if (sessionStateRef.current === 'sharing') {
+        try {
+          if (typeof pc.restartIce === 'function') {
+            pc.restartIce();
+          }
+          void pc
+            .createOffer({ iceRestart: true })
+            .then((offer) => pc.setLocalDescription(offer))
+            .then(() => {
+              if (pc.localDescription) {
+                signalingRef.current?.sendOffer(peerId, pc.localDescription);
+              }
+            })
+            .catch(() => {});
+          return true;
+        } catch {
+          return false;
         }
-      } catch {
-        // ignore malformed control message
       }
-    };
-  }, []);
+
+      if (sessionStateRef.current === 'receiving') {
+        signalingRef.current?.requestIceRestart(peerId);
+        return true;
+      }
+
+      return false;
+    },
+    []
+  );
+
+  const startSessionKeepAliveAndWatchdog = useCallback(
+    (peerId: string, role: 'sender' | 'receiver') => {
+      if (heartbeatTimerRef.current !== null) {
+        window.clearInterval(heartbeatTimerRef.current);
+      }
+      if (watchdogTimerRef.current !== null) {
+        window.clearInterval(watchdogTimerRef.current);
+      }
+
+      lastRxActivityAtRef.current = Date.now();
+      bufferStuckSinceRef.current = null;
+
+      // 3-second control heartbeat keeps NAT/TURN UDP bindings alive even when screen is static
+      heartbeatTimerRef.current = window.setInterval(() => {
+        const ch = controlChannelRef.current;
+        if (ch && ch.readyState === 'open') {
+          try {
+            ch.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+          } catch {
+            // ignore
+          }
+        }
+      }, 3000);
+
+      watchdogTimerRef.current = window.setInterval(() => {
+        const pc = pcRef.current;
+        if (!pc || pc.connectionState === 'closed' || sessionStateRef.current === 'idle') {
+          return;
+        }
+
+        const now = Date.now();
+        if (role === 'sender') {
+          const dc = frameChannelRef.current;
+          if (isNativeSessionRef.current && dc) {
+            if (dc.readyState === 'closed' || dc.readyState === 'closing') {
+              triggerIceRestart(peerId, 'Stream channel closed — reconnecting...');
+              return;
+            }
+            if (dc.bufferedAmount > 500_000) {
+              if (bufferStuckSinceRef.current === null) {
+                bufferStuckSinceRef.current = now;
+              } else if (now - bufferStuckSinceRef.current > 5500) {
+                bufferStuckSinceRef.current = now;
+                triggerIceRestart(peerId, 'Upload stalled — refreshing connection...');
+                return;
+              }
+            } else {
+              bufferStuckSinceRef.current = null;
+            }
+          }
+        } else {
+          // Receiver stall detection: no frame or heartbeat for > 6s
+          const idleMs = now - lastRxActivityAtRef.current;
+          if (idleMs > 6000) {
+            const ch = controlChannelRef.current;
+            if (ch && ch.readyState === 'open') {
+              try {
+                ch.send(JSON.stringify({ type: 'need-frame' }));
+              } catch {
+                // ignore
+              }
+            }
+            triggerIceRestart(peerId, 'No stream data received — reconnecting...');
+          }
+        }
+      }, 2500);
+    },
+    [triggerIceRestart]
+  );
+
+  const attachControlChannel = useCallback(
+    (channel: RTCDataChannel) => {
+      controlChannelRef.current = channel;
+      channel.onmessage = (evt) => {
+        if (typeof evt.data !== 'string') return;
+        lastRxActivityAtRef.current = Date.now();
+        try {
+          const msg = JSON.parse(evt.data) as {
+            type?: string;
+            low?: boolean;
+            ts?: number;
+            message?: string;
+            resolved?: boolean;
+          };
+          if (msg.type === 'net') {
+            setIsLowNetwork(Boolean(msg.low));
+          } else if (msg.type === 'ping') {
+            if (channel.readyState === 'open') {
+              try {
+                channel.send(JSON.stringify({ type: 'pong', ts: msg.ts }));
+              } catch {
+                // ignore
+              }
+            }
+          } else if (msg.type === 'pong') {
+            setDiagnosticIssue((prev) =>
+              prev && /reconnecting|no stream data|stalled/i.test(prev.message) ? null : prev
+            );
+          } else if (msg.type === 'need-frame') {
+            if (latestNativeBytesRef.current) {
+              sendNativeFrameOverChannel(latestNativeBytesRef.current, true);
+            }
+          } else if (msg.type === 'issue') {
+            if (msg.resolved) {
+              setDiagnosticIssue(null);
+            } else if (msg.message) {
+              setDiagnosticIssue({ message: msg.message, severity: 'warning' });
+            }
+          }
+        } catch {
+          // ignore malformed control message
+        }
+      };
+    },
+    [sendNativeFrameOverChannel]
+  );
 
   const createPeerConnection = useCallback(
     (peerId: string) => {
@@ -677,7 +855,6 @@ export function useScreenMirror() {
 
       const pc = new RTCPeerConnection(ICE_SERVERS);
       pcRef.current = pc;
-      let iceRetried = false;
 
       pc.onicecandidate = (event) => {
         if (event.candidate && event.candidate.candidate) {
@@ -686,6 +863,7 @@ export function useScreenMirror() {
       };
 
       pc.ontrack = (event) => {
+        lastRxActivityAtRef.current = Date.now();
         const [stream] = event.streams;
         if (stream) {
           setRemoteStream(stream);
@@ -702,6 +880,10 @@ export function useScreenMirror() {
           frameChannelRef.current = ch;
 
           const deliverCompleteBlob = (blob: Blob) => {
+            lastRxActivityAtRef.current = Date.now();
+            setDiagnosticIssue((prev) =>
+              prev && /reconnecting|no stream data|stalled/i.test(prev.message) ? null : prev
+            );
             if (!hasRemoteFramesRef.current) {
               hasRemoteFramesRef.current = true;
               setHasRemoteFrames(true);
@@ -714,6 +896,7 @@ export function useScreenMirror() {
           };
 
           const handleIncomingBuffer = (buf: ArrayBuffer) => {
+            lastRxActivityAtRef.current = Date.now();
             const bytes = new Uint8Array(buf);
             if (bytes.length < 4) return;
 
@@ -783,6 +966,15 @@ export function useScreenMirror() {
               void msgEvt.data.arrayBuffer().then(handleIncomingBuffer).catch(() => {});
             }
           };
+          ch.onclose = () => {
+            if (sessionStateRef.current === 'receiving') {
+              setDiagnosticIssue({
+                message: 'Stream channel interrupted — reconnecting...',
+                severity: 'warning',
+              });
+              signalingRef.current?.requestIceRestart(peerId);
+            }
+          };
         } else if (ch.label === 'control') {
           attachControlChannel(ch);
         }
@@ -791,27 +983,44 @@ export function useScreenMirror() {
       pc.oniceconnectionstatechange = () => {
         const state = pc.iceConnectionState;
         if (state === 'connected' || state === 'completed') {
-          iceRetried = false;
+          iceRetryCountRef.current = 0;
+          lastRxActivityAtRef.current = Date.now();
+          if (disconnectTimerRef.current !== null) {
+            window.clearTimeout(disconnectTimerRef.current);
+            disconnectTimerRef.current = null;
+          }
+          setDiagnosticIssue((prev) =>
+            prev && /network|reconnecting|stalled|channel/i.test(prev.message) ? null : prev
+          );
           return;
         }
+
+        if (state === 'disconnected') {
+          setDiagnosticIssue({
+            message: 'Network interrupted — reconnecting...',
+            severity: 'warning',
+          });
+          if (disconnectTimerRef.current === null) {
+            disconnectTimerRef.current = window.setTimeout(() => {
+              disconnectTimerRef.current = null;
+              if (
+                pcRef.current === pc &&
+                (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed')
+              ) {
+                triggerIceRestart(peerId, 'Network interrupted — restarting connection...');
+              }
+            }, 2500);
+          }
+          return;
+        }
+
         if (state === 'failed') {
-          if (!iceRetried && sessionStateRef.current === 'sharing') {
-            iceRetried = true;
-            try {
-              pc.restartIce();
-              void pc
-                .createOffer({ iceRestart: true })
-                .then((offer) => pc.setLocalDescription(offer))
-                .then(() => {
-                  if (pc.localDescription) {
-                    signalingRef.current?.sendOffer(peerId, pc.localDescription);
-                  }
-                })
-                .catch(() => {});
-              return;
-            } catch {
-              // fall through to close
-            }
+          if (disconnectTimerRef.current !== null) {
+            window.clearTimeout(disconnectTimerRef.current);
+            disconnectTimerRef.current = null;
+          }
+          if (triggerIceRestart(peerId, 'Connection dropped — reconnecting...')) {
+            return;
           }
           if (sessionStateRef.current !== 'idle') {
             signalingRef.current?.stopMirror(peerId);
@@ -830,7 +1039,7 @@ export function useScreenMirror() {
 
       return pc;
     },
-    [attachControlChannel, drawFrameOnCanvas, resetToIdle]
+    [attachControlChannel, drawFrameOnCanvas, resetToIdle, triggerIceRestart]
   );
 
   useEffect(() => {
@@ -918,6 +1127,7 @@ export function useScreenMirror() {
           }
 
           startAdaptiveNetworkMonitor(pc, 'sender');
+          startSessionKeepAliveAndWatchdog(payload.peerId, 'sender');
 
           const offer = await pc.createOffer();
           await pc.setLocalDescription(offer);
@@ -941,6 +1151,7 @@ export function useScreenMirror() {
           const pc = canReusePc ? pcRef.current! : createPeerConnection(payload.fromId);
           if (!canReusePc) {
             startAdaptiveNetworkMonitor(pc, 'receiver');
+            startSessionKeepAliveAndWatchdog(payload.fromId, 'receiver');
           }
 
           await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
@@ -995,6 +1206,15 @@ export function useScreenMirror() {
           // Ignore stale ICE candidates during teardown
         }
       },
+      onIceRestartRequest: (payload) => {
+        if (!mounted) return;
+        if (
+          sessionStateRef.current === 'sharing' &&
+          activePeerRef.current?.id === payload.fromId
+        ) {
+          triggerIceRestart(payload.fromId, 'Refreshing connection for viewer...');
+        }
+      },
       onEnded: () => {
         if (!mounted) return;
         if (sessionStateRef.current !== 'idle') {
@@ -1027,6 +1247,8 @@ export function useScreenMirror() {
     resetToIdle,
     sendNativeFrameOverChannel,
     startAdaptiveNetworkMonitor,
+    startSessionKeepAliveAndWatchdog,
+    triggerIceRestart,
     triggerSearchPulse,
   ]);
 
@@ -1101,6 +1323,27 @@ export function useScreenMirror() {
               signalingRef.current?.stopMirror(peer.id);
             }
             resetToIdle('Screen sharing stopped.');
+          },
+          (issue) => {
+            if (issue.resolved) {
+              setDiagnosticIssue(null);
+            } else {
+              setDiagnosticIssue({ message: issue.message, severity: 'warning' });
+            }
+            const ch = controlChannelRef.current;
+            if (ch && ch.readyState === 'open') {
+              try {
+                ch.send(
+                  JSON.stringify({
+                    type: 'issue',
+                    message: issue.message,
+                    resolved: Boolean(issue.resolved),
+                  })
+                );
+              } catch {
+                // ignore
+              }
+            }
           }
         );
 
@@ -1175,6 +1418,29 @@ export function useScreenMirror() {
             // ignore if read-only in older browser
           }
         }
+        videoTrack.onmute = () => {
+          const msg = 'Screen capture paused by phone or browser';
+          setDiagnosticIssue({ message: msg, severity: 'warning' });
+          const ch = controlChannelRef.current;
+          if (ch && ch.readyState === 'open') {
+            try {
+              ch.send(JSON.stringify({ type: 'issue', message: msg, resolved: false }));
+            } catch {
+              // ignore
+            }
+          }
+        };
+        videoTrack.onunmute = () => {
+          setDiagnosticIssue(null);
+          const ch = controlChannelRef.current;
+          if (ch && ch.readyState === 'open') {
+            try {
+              ch.send(JSON.stringify({ type: 'issue', message: '', resolved: true }));
+            } catch {
+              // ignore
+            }
+          }
+        };
         videoTrack.onended = () => {
           const peer = activePeerRef.current;
           if (peer) {
@@ -1234,6 +1500,12 @@ export function useScreenMirror() {
     setIncomingRequest(null);
   }, [incomingRequest]);
 
+  const streamIssue: StreamIssue | null =
+    diagnosticIssue ??
+    (isLowNetwork
+      ? { message: 'Low network — optimizing quality', severity: 'warning' }
+      : null);
+
   return {
     deviceName,
     platform,
@@ -1255,6 +1527,7 @@ export function useScreenMirror() {
     remoteStream,
     hasRemoteFrames,
     isLowNetwork,
+    streamIssue,
     registerRemoteCanvas,
     registerLocalPreviewCanvas,
     refreshDevices,
